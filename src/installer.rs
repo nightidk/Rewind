@@ -147,7 +147,8 @@ impl Installation {
         fs::create_dir(&staged)?;
         fs::create_dir(&backup)?;
         package.extract_with_progress(&staged, |percent| {
-            progress(InstallProgress::new("extract", 5 + percent * 4 / 5));
+            let extract_percent = (u16::from(percent) * 4 / 5) as u8;
+            progress(InstallProgress::new("extract", 5 + extract_percent));
         })?;
         fs::write(staged.join(MARKER), env!("CARGO_PKG_VERSION"))?;
         progress(InstallProgress::new("profile", 88));
@@ -864,6 +865,7 @@ fn install_updates_the_complete_bundle_and_uninstall_removes_it() -> Result<()> 
     })?;
     assert_eq!(progress.first(), Some(&0));
     assert_eq!(progress.last(), Some(&100));
+    assert!(progress.contains(&85));
     assert!(progress.windows(2).all(|pair| pair[0] <= pair[1]));
     with_registration(true)?;
     assert_eq!(
