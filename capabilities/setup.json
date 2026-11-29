@@ -1,0 +1,12 @@
+{
+  "identifier": "setup-window",
+  "description": "Confirmation and window controls for Rewind setup.",
+  "windows": ["setup"],
+  "permissions": [
+    "allow-setup-confirm",
+    "allow-setup-install",
+    "allow-browse-path",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging"
+  ]
+}

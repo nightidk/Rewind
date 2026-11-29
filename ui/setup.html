@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Rewind</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/setup.css">
+  <script type="module" src="/setup.js"></script>
+</head>
+<body class="setup">
+  <header class="masthead" data-tauri-drag-region>
+    <div class="identity" data-tauri-drag-region>
+      <span class="mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path fill="currentColor" d="M11 5v14L2 12l9-7Zm10 0v14l-9-7 9-7Z"/></svg>
+      </span>
+      <span class="brand">rewind<span>.</span></span>
+    </div>
+    <span class="setup-version" id="setup-version" data-tauri-drag-region></span>
+    <div class="window-controls">
+      <button type="button" class="window-control" data-window="close" aria-label="Закрыть">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+  </header>
+  <form id="setup-form">
+    <main class="setup-content">
+      <h1 id="setup-title"></h1>
+      <p class="hint" id="setup-detail" hidden></p>
+      <div class="panel setup-directory path-control" id="setup-directory" hidden>
+        <label for="setup-path">Папка установки</label>
+        <input id="setup-path" type="text" readonly>
+        <button type="button" class="pill" id="setup-browse">Обзор…</button>
+      </div>
+      <div class="download-progress setup-progress" id="setup-progress" hidden>
+        <div class="download-meta"><strong id="install-percent"></strong><span id="install-stage" role="status"></span></div>
+        <progress id="install-progress" max="100" aria-label="Ход установки"></progress>
+      </div>
+      <label class="panel remember-close setup-settings" id="setup-launch" hidden>
+        <input id="launch-rewind" type="checkbox" checked>Запустить Rewind
+      </label>
+      <label class="panel remember-close setup-settings" id="setup-settings" hidden>
+        <input id="delete-settings" type="checkbox">Удалить пользовательские настройки
+      </label>
+      <p class="prompt-error" id="setup-error" role="alert" hidden></p>
+    </main>
+    <div class="setup-actions">
+      <button type="button" class="pill" id="setup-cancel">Отмена</button>
+      <button type="submit" class="pill primary" id="setup-confirm" disabled></button>
+    </div>
+  </form>
+</body>
+</html>

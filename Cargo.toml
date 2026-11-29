@@ -1,18 +1,20 @@
 [package]
 name = "rewind"
-version = "0.6.1"
+version = "0.7.0"
 description = "Instant replay for Windows"
 repository = "https://github.com/nightidk/Rewind"
 edition = "2024"
 rust-version = "1.90"
 
 [build-dependencies]
+cc = "1.2"
 tauri-build = "=2.5.1"
 
 [dependencies]
 anyhow = "1.0.100"
 chrono = { version = "0.4.42", default-features = false, features = ["clock"] }
 dirs = "6.0.0"
+flate2 = "1.1"
 semver = "1.0.27"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
@@ -38,12 +40,15 @@ windows = { version = "0.61.3", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+zip = { version = "=6.0.0", default-features = false, features = ["deflate-flate2"] }

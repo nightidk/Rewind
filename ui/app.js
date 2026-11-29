@@ -573,6 +573,7 @@ window.rewind = {
     shortcut = config.shortcut;
     fill(settings, config.displays);
     ffmpegEdited = false;
+    $("#ffmpeg-config").hidden = Boolean(config.embedded_ffmpeg);
     this.detectedFfmpeg(config.detected_ffmpeg);
     storage();
     onText("#function-key", "F" + settings.shortcut);

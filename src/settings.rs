@@ -1,3 +1,5 @@
+use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -210,9 +212,51 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub const FILE: &str = "settings.json";
+
+    pub fn directory() -> Result<PathBuf> {
+        crate::startup::known_folder(&windows::Win32::UI::Shell::FOLDERID_Documents)
+            .map(|folder| folder.join("Rewind"))
+            .context("Не удалось найти папку «Документы»")
+    }
+
+    pub fn existing_directory<'a>(directories: &[&'a Path]) -> Result<Option<&'a Path>> {
+        for &directory in directories {
+            if directory.join(Self::FILE).try_exists()? {
+                return Ok(Some(directory));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn migrate(directory: &Path, previous: &[&Path]) -> Result<()> {
+        let destination = directory.join(Self::FILE);
+        if destination.try_exists()? {
+            return Ok(());
+        }
+        let Some(previous) = Self::existing_directory(previous)? else {
+            return Ok(());
+        };
+        let source = previous.join(Self::FILE);
+        let bytes = fs::read(&source)?;
+        fs::create_dir_all(directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        match file.persist_noclobber(destination) {
+            Ok(_) => {
+                // Documents is authoritative once the full copy is committed.
+                let _ = fs::remove_file(source);
+                Ok(())
+            }
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn load(directory: &Path) -> Result<Self> {
-        let path = directory.join("settings.json");
-        match std::fs::read(path) {
+        let path = directory.join(Self::FILE);
+        match fs::read(path) {
             Ok(bytes) => {
                 let mut settings: Self =
                     serde_json::from_slice(&bytes).context("Ошибка чтения настроек")?;
@@ -225,16 +269,17 @@ impl Settings {
                 }
                 Ok(settings)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).context("Ошибка чтения настроек"),
         }
     }
 
     pub fn write(&self, directory: &Path) -> Result<()> {
+        fs::create_dir_all(directory)?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer_pretty(&mut file, self)?;
         file.as_file().sync_all()?;
-        file.persist(directory.join("settings.json"))?;
+        file.persist(directory.join(Self::FILE))?;
         Ok(())
     }
 
@@ -330,6 +375,34 @@ impl Settings {
         }
         apps
     }
+}
+
+#[cfg(test)]
+#[test]
+fn settings_migration_prefers_the_installation_then_keeps_the_documents_copy() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let installed = root.path().join("Installation");
+    let legacy = root.path().join("AppData");
+    let documents = root.path().join("Documents/Rewind");
+    let from_installation = Settings {
+        fps: 45,
+        ..Settings::default()
+    };
+    let from_legacy = Settings {
+        fps: 90,
+        ..Settings::default()
+    };
+    from_installation.write(&installed)?;
+    from_legacy.write(&legacy)?;
+
+    Settings::migrate(&documents, &[&installed, &legacy])?;
+    assert_eq!(Settings::load(&documents)?.fps, 45);
+    assert!(!installed.join(Settings::FILE).exists());
+
+    Settings::migrate(&documents, &[&installed, &legacy])?;
+    assert_eq!(Settings::load(&documents)?.fps, 45);
+    assert!(legacy.join(Settings::FILE).is_file());
+    Ok(())
 }
 
 #[cfg(test)]

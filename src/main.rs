@@ -2,16 +2,21 @@
 
 mod applications;
 mod audio;
+mod audio_recording;
 mod control_panel;
 mod diagnostics;
 mod download_progress;
 mod ffmpeg;
+mod ffmpeg_native;
+mod installer;
 mod localization;
 mod overlay;
 mod path_picker;
 mod recorder;
 mod release_notes;
 mod settings;
+mod setup_package;
+mod setup_window;
 mod startup;
 mod tray_panel;
 mod updater;
@@ -19,8 +24,7 @@ mod window_events;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::os::windows::fs::OpenOptionsExt;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{
@@ -46,7 +50,7 @@ use tauri::{
     WindowEvent,
 };
 use tray_panel::TrayPanel;
-use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_SHARING_VIOLATION, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
@@ -427,16 +431,12 @@ fn save_preferences(directory: &Path, settings: &mut Settings, next: Preferences
 fn open_data() -> Result<(PathBuf, File)> {
     let directory = std::env::var_os("REWIND_DATA_DIR")
         .map(PathBuf::from)
-        .or_else(|| dirs::data_local_dir().map(|path| path.join("Rewind")))
+        .or_else(installer::installed_directory)
+        .or_else(installer::legacy_directory)
         .context("Не удалось найти папку данных приложения")?;
     fs::create_dir_all(&directory)?;
     let directory = directory.canonicalize()?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(directory.join("rewind.lock"))
+    let lock = window_events::lock_profile(&directory)
         .context("Rewind уже открыт или папка данных недоступна")?;
     Ok((directory, lock))
 }
@@ -462,9 +462,9 @@ fn run() -> Result<()> {
     let (directory, lock) = match open_data() {
         Err(error)
             if windows_startup
-                && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                    error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32)
-                }) =>
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(window_events::profile_is_locked) =>
         {
             return Ok(());
         }
@@ -474,20 +474,45 @@ fn run() -> Result<()> {
     let _journal = diagnostics::Journal::start(&logs)
         .inspect_err(|error| eprintln!("Could not start Rewind log: {error}"))
         .ok();
+    let shutdown_request = window_events::ShutdownRequest::listen(&directory)
+        .inspect_err(|error| {
+            diagnostics::record(
+                "app",
+                format_args!("Could not register installer shutdown: {error:#}"),
+            )
+        })
+        .ok();
+    ensure!(
+        !installer::requires_libraries() || ffmpeg_native::library().is_some(),
+        "Не удалось загрузить библиотеки записи. Переустановите Rewind."
+    );
     diagnostics::record(
         "app",
         format_args!("Rewind {} started", env!("CARGO_PKG_VERSION")),
     );
-    let (mut settings, load_error) = match Settings::load(&directory).and_then(|settings| {
-        settings.validate()?;
-        Ok(settings)
-    }) {
-        Ok(settings) => (settings, None),
-        Err(error) => (
-            Settings::default(),
-            Some(format!("{error:#}. Проверьте настройки перед записью.")),
-        ),
+    let settings_directory = if std::env::var_os("REWIND_DATA_DIR").is_some() {
+        directory.clone()
+    } else {
+        let destination = Settings::directory()?;
+        let legacy = installer::legacy_directory();
+        let previous: Vec<_> = std::iter::once(directory.as_path())
+            .chain(legacy.as_deref())
+            .collect();
+        Settings::migrate(&destination, &previous)
+            .context("Не удалось перенести настройки Rewind в папку «Документы»")?;
+        destination
     };
+    let (mut settings, load_error) =
+        match Settings::load(&settings_directory).and_then(|settings| {
+            settings.validate()?;
+            Ok(settings)
+        }) {
+            Ok(settings) => (settings, None),
+            Err(error) => (
+                Settings::default(),
+                Some(format!("{error:#}. Проверьте настройки перед записью.")),
+            ),
+        };
     if windows_startup && !settings.preferences.start_with_windows {
         return Ok(());
     }
@@ -754,10 +779,11 @@ fn run() -> Result<()> {
             };
             let send_settings = |settings: &Settings, displays: &[Display], shortcut: bool| {
                 let detected_ffmpeg = ffmpeg::find(&settings.ffmpeg, &directory);
+                let embedded_ffmpeg = ffmpeg_native::library().is_some();
                 ipc(
                     &view,
                     "configure",
-                    &json!({"settings": settings, "displays": displays, "shortcut": shortcut, "tray": tray.is_some(), "detected_ffmpeg": detected_ffmpeg}),
+                    &json!({"settings": settings, "displays": displays, "shortcut": shortcut, "tray": tray.is_some(), "detected_ffmpeg": detected_ffmpeg, "embedded_ffmpeg": embedded_ffmpeg}),
                 );
             };
             if matches!(
@@ -876,7 +902,7 @@ fn run() -> Result<()> {
                         next.fps = quick.fps;
                         next.export_codec = quick.export_codec;
                         next.validate()?;
-                        next.write(&directory)
+                        next.write(&settings_directory)
                             .context("Не удалось сохранить настройки")?;
                         settings = next;
                         recorder.error = None;
@@ -1055,7 +1081,8 @@ fn run() -> Result<()> {
                             preferences.overlay_shortcut = settings.preferences.overlay_shortcut;
                             let enable_updates =
                                 preferences.auto_update && !settings.preferences.auto_update;
-                            let result = save_preferences(&directory, &mut settings, preferences);
+                            let result =
+                                save_preferences(&settings_directory, &mut settings, preferences);
                             send_preferences(&settings);
                             if result.is_err() {
                                 ipc(&view, "preferencesSaveError", &true);
@@ -1080,7 +1107,7 @@ fn run() -> Result<()> {
                                     close_behavior: behavior,
                                     ..settings.preferences
                                 };
-                                save_preferences(&directory, &mut settings, preferences)?;
+                                save_preferences(&settings_directory, &mut settings, preferences)?;
                                 send_preferences(&settings);
                             }
                             close(&view, behavior, &mut quitting)?;
@@ -1093,7 +1120,9 @@ fn run() -> Result<()> {
                                 );
                                 let detected = ffmpeg::find(&settings.ffmpeg, &directory);
                                 ipc(&view, "detectedFfmpeg", &detected);
-                                if let Some(path) = detected {
+                                if ffmpeg_native::library().is_some() {
+                                    start_capture(&mut recorder, &mut displays, &settings)?;
+                                } else if let Some(path) = detected {
                                     let mut capture = settings.clone();
                                     capture.ffmpeg = path;
                                     start_capture(&mut recorder, &mut displays, &capture)?;
@@ -1148,7 +1177,7 @@ fn run() -> Result<()> {
                                         );
                                         let mut next = settings.clone();
                                         next.ffmpeg = path;
-                                        next.write(&directory)
+                                        next.write(&settings_directory)
                                             .context("Не удалось сохранить настройки")?;
                                         settings.ffmpeg = next.ffmpeg;
                                         ipc(&view, "ffmpegPath", &settings.ffmpeg);
@@ -1175,7 +1204,7 @@ fn run() -> Result<()> {
                             let changed = next.shortcut != settings.shortcut;
                             let newly_registered =
                                 (changed || !shortcut) && register_shortcut(hwnd, next.shortcut);
-                            if let Err(error) = next.write(&directory) {
+                            if let Err(error) = next.write(&settings_directory) {
                                 if newly_registered {
                                     unregister_shortcut(hwnd, next.shortcut);
                                 }
@@ -1293,9 +1322,11 @@ fn run() -> Result<()> {
                                 );
                                 let mut preferences = settings.preferences;
                                 preferences.overlay_shortcut = shortcut;
-                                if let Err(error) =
-                                    save_preferences(&directory, &mut settings, preferences)
-                                {
+                                if let Err(error) = save_preferences(
+                                    &settings_directory,
+                                    &mut settings,
+                                    preferences,
+                                ) {
                                     let _ = unsafe { UnregisterHotKey(Some(hwnd), id) };
                                     return Err(error);
                                 }
@@ -1320,7 +1351,20 @@ fn run() -> Result<()> {
                     }
                     Ok(())
                 })(),
-                AppEvent::Tick => Ok(()),
+                AppEvent::Tick => {
+                    if !quitting
+                        && shutdown_request
+                            .as_ref()
+                            .is_some_and(|request| request.take())
+                    {
+                        diagnostics::record(
+                            "app",
+                            format_args!("Installer requested Rewind shutdown"),
+                        );
+                        quitting = true;
+                    }
+                    Ok(())
+                }
             };
             suspend_overlay_hotkey.set(quitting || capturing_overlay_shortcut);
             let mut capture_failed = false;
@@ -1405,7 +1449,7 @@ fn run() -> Result<()> {
             if active != buffer_active {
                 buffer_active = active;
                 settings.resume_buffer = active;
-                if let Err(error) = settings.write(&directory) {
+                if let Err(error) = settings.write(&settings_directory) {
                     recorder.error =
                         Some(format!("Не удалось запомнить состояние буфера: {error:#}"));
                     status = recorder.status();
@@ -1504,7 +1548,16 @@ fn run() -> Result<()> {
 
 fn main() {
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(w!("Rewind.Replay")) };
-    if let Err(error) = run() {
+    if let Err(error) =
+        installer::dispatch().and_then(|handled| if handled { Ok(()) } else { run() })
+    {
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--make-installer")
+        {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
         let message = format!("{error:#}");
         let message = Locale::system().text(&message);
         unsafe {
@@ -1515,6 +1568,7 @@ fn main() {
                 MB_ICONERROR,
             )
         };
+        std::process::exit(1);
     }
 }
 

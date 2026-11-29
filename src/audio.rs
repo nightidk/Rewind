@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU16, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering},
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -406,9 +406,15 @@ impl AppInput {
 pub struct Feed {
     pub name: String,
     pub channels: usize,
-    stop: Arc<AtomicBool>,
-    level: Arc<AtomicU16>,
+    state: Arc<FeedState>,
     thread: Option<JoinHandle<Result<()>>>,
+}
+
+#[derive(Default)]
+pub struct FeedState {
+    stop: AtomicBool,
+    level: AtomicU16,
+    pub started: AtomicI64,
 }
 
 impl Feed {
@@ -450,16 +456,13 @@ impl Feed {
             system.then(|| settings.system_device.clone()),
             mic.then(|| settings.microphone_device.clone()),
         ];
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_for_thread = Arc::clone(&stop);
-        let level = Arc::new(AtomicU16::new(0));
-        let level_for_thread = Arc::clone(&level);
+        let state = Arc::new(FeedState::default());
+        let thread_state = Arc::clone(&state);
         let channels = 4 + apps.len() * 2;
         let thread = thread::spawn(move || {
             run_feed(
                 &handle,
-                &stop_for_thread,
-                &level_for_thread,
+                &thread_state,
                 &ids,
                 &apps,
                 synthetic,
@@ -469,14 +472,17 @@ impl Feed {
         Ok(Some(Self {
             name,
             channels,
-            stop,
-            level,
+            state,
             thread: Some(thread),
         }))
     }
 
     pub fn take_level(&self) -> u16 {
-        self.level.swap(0, Ordering::Relaxed)
+        self.state.level.swap(0, Ordering::Relaxed)
+    }
+
+    pub fn state(&self) -> Arc<FeedState> {
+        Arc::clone(&self.state)
     }
 
     pub fn check(&mut self) -> Result<()> {
@@ -494,7 +500,7 @@ impl Feed {
 
 impl Drop for Feed {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.state.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -503,13 +509,17 @@ impl Drop for Feed {
 
 fn run_feed(
     handle: &OwnedHandle,
-    stop: &AtomicBool,
-    level: &AtomicU16,
+    state: &FeedState,
     ids: &[Option<String>; 2],
     apps: &[String],
     synthetic: bool,
     microphone_muted: &AtomicBool,
 ) -> Result<()> {
+    let FeedState {
+        stop,
+        level,
+        started,
+    } = state;
     let _com = Com::new()?;
     struct AudioPriority(HANDLE);
     impl Drop for AudioPriority {
@@ -543,6 +553,7 @@ fn run_feed(
         QueryPerformanceFrequency(&mut frequency)?;
         QueryPerformanceCounter(&mut origin)?;
     }
+    started.store(chrono::Utc::now().timestamp_micros(), Ordering::Release);
     let clock = |counter: i64| {
         (counter / frequency) * 10_000_000 + (counter % frequency) * 10_000_000 / frequency
     };

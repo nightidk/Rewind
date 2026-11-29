@@ -11,22 +11,25 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{
     FOLDERID_Startup, IShellLinkW, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath, ShellLink,
 };
+use windows::core::GUID;
 use windows::core::{HSTRING, Interface};
 
 pub const ARGUMENT: &str = "--windows-startup";
 const SHORTCUT: &str = "Rewind.lnk";
 
 pub fn set_enabled(enabled: bool) -> Result<()> {
-    (|| {
-        let folder = unsafe {
-            let wide = SHGetKnownFolderPath(&FOLDERID_Startup, KF_FLAG_DONT_VERIFY, None)?;
-            let folder = PathBuf::from(OsString::from_wide(wide.as_wide()));
-            CoTaskMemFree(Some(wide.0.cast()));
-            folder
-        };
-        set_shortcut(&folder, enabled)
-    })()
-    .context("Не удалось изменить автозапуск Rewind")
+    known_folder(&FOLDERID_Startup)
+        .and_then(|folder| set_shortcut(&folder, enabled))
+        .context("Не удалось изменить автозапуск Rewind")
+}
+
+pub fn known_folder(id: &GUID) -> Result<PathBuf> {
+    unsafe {
+        let wide = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None)?;
+        let folder = PathBuf::from(OsString::from_wide(wide.as_wide()));
+        CoTaskMemFree(Some(wide.0.cast()));
+        Ok(folder)
+    }
 }
 
 fn set_shortcut(folder: &Path, enabled: bool) -> Result<()> {
@@ -37,14 +40,19 @@ fn set_shortcut(folder: &Path, enabled: bool) -> Result<()> {
             _ => Ok(()),
         };
     }
-    let exe = std::env::current_exe()?;
-    fs::create_dir_all(folder)?;
+    write_shortcut(&shortcut, &std::env::current_exe()?, ARGUMENT)
+}
+
+pub fn write_shortcut(shortcut: &Path, exe: &Path, arguments: &str) -> Result<()> {
+    if let Some(parent) = shortcut.parent() {
+        fs::create_dir_all(parent)?;
+    }
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let result = (|| {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
             link.SetPath(&HSTRING::from(exe.as_os_str()))?;
-            link.SetArguments(&HSTRING::from(ARGUMENT))?;
+            link.SetArguments(&HSTRING::from(arguments))?;
             link.cast::<IPersistFile>()?
                 .Save(&HSTRING::from(shortcut.as_os_str()), true)
         })();

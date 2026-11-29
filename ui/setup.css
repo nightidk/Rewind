@@ -1,0 +1,107 @@
+.setup {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  padding-inline: 24px;
+  border: 1px solid var(--line);
+}
+
+.setup .masthead {
+  position: static;
+  min-height: 70px;
+  border-bottom: 1px solid var(--line);
+  gap: 12px;
+}
+
+.setup-version {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+#setup-form {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.setup-content {
+  flex: 1;
+  padding: 25px 0 20px;
+}
+
+.setup-content h1 {
+  font-size: 33px;
+}
+
+#setup-detail {
+  margin-top: 8px;
+}
+
+.setup-directory {
+  display: grid;
+  gap: 8px;
+  margin-top: 18px;
+  padding: 12px 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.setup-directory label {
+  grid-column: 1 / -1;
+}
+
+.setup-directory input {
+  height: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+}
+
+.setup-directory .pill {
+  min-height: 32px;
+  font-size: 12px;
+  padding-inline: 12px;
+}
+
+.setup-progress {
+  display: grid;
+  gap: 12px;
+  margin-top: 24px;
+}
+
+.setup-directory input:focus-visible {
+  outline: 1px solid var(--green);
+  outline-offset: 3px;
+}
+
+.setup-settings {
+  min-height: 51px;
+  margin: 17px 0 0;
+  padding: 10px 14px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.setup-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  padding: 15px 0 17px;
+  border-top: 1px solid var(--line);
+}
+
+#setup-confirm[data-remove] {
+  color: #ffac9e;
+  background: #281714;
+  border-color: #64352d;
+}
+
+#setup-confirm[data-remove]:not(:disabled):hover {
+  color: #fff;
+  background: #45221c;
+  border-color: var(--alert);
+}

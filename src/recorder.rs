@@ -24,8 +24,9 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
 
-use crate::audio::Feed;
+use crate::audio_recording::{AudioRecording, Snapshot};
 use crate::diagnostics;
+use crate::ffmpeg_native;
 use crate::settings::{CaptureMode, Encoder, ExportCodec, Settings};
 
 const SEGMENT: u32 = 2;
@@ -244,7 +245,7 @@ fn clip_start(segments: &[Segment], seconds: u32) -> usize {
     first.min(segments.len().saturating_sub(1))
 }
 
-fn log_tail(path: &Path) -> String {
+pub fn log_tail(path: &Path) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
@@ -257,8 +258,9 @@ fn log_tail(path: &Path) -> String {
 
 struct Session {
     process: Option<Process>,
-    audio: Option<Feed>,
-    directory: TempDir,
+    native_video: Option<ffmpeg_native::Task>,
+    audio: Option<AudioRecording>,
+    directory: Arc<TempDir>,
     settings: Settings,
     segments: Vec<Segment>,
     buffer_from: u32,
@@ -280,6 +282,10 @@ struct CaptureProgress {
 }
 
 impl Session {
+    fn active(&self) -> bool {
+        self.process.is_some() || self.native_video.is_some()
+    }
+
     fn start(
         root: &Path,
         settings: &Settings,
@@ -290,16 +296,27 @@ impl Session {
         let direct = matches!(plan.input, VideoInput::Dxgi { .. } | VideoInput::Wgc { .. })
             && plan.encoder == Encoder::Nvidia
             && settings.native_resolution;
-        let directory = Builder::new().prefix("buffer-").tempdir_in(root)?;
-        let audio = Feed::spawn(
+        let directory = Arc::new(Builder::new().prefix("buffer-").tempdir_in(root)?);
+        let epoch = chrono::Utc::now().timestamp_micros();
+        let audio = AudioRecording::start(
+            directory.path(),
             settings,
             synthetic,
-            &chrono::Local::now()
-                .timestamp_nanos_opt()
-                .unwrap_or_default()
-                .to_string(),
             microphone_muted,
-        )?;
+            epoch,
+        )
+        .unwrap_or_else(|error| {
+            diagnostics::record(
+                "audio",
+                format_args!("Could not start audio encoder: {error:#}"),
+            );
+            None
+        });
+        // Capture sources have their own PTS origins. Tie the first video frame to the same
+        // session clock as audio, then preserve the capture source's frame timing.
+        let filter_clock = format!(
+            "setpts='PTS-STARTPTS+if(eq(N,0),st(0,max(0,RTCTIME-{epoch})),ld(0))/(1000000*TB)'"
+        );
         let mut cmd = command(&settings.ffmpeg);
         cmd.current_dir(directory.path())
             .stdin(Stdio::piped())
@@ -328,6 +345,115 @@ impl Session {
             )
         };
         let software_video = format!("{size_filter},setsar=1");
+        let hardware = match &plan.input {
+            VideoInput::Wgc { adapter, monitor } => Some((
+                format!(
+                    "gfxcapture=hmonitor={monitor}:max_framerate={}:capture_cursor={}",
+                    settings.fps,
+                    u8::from(settings.cursor)
+                ),
+                *adapter,
+                CaptureMode::Wgc,
+            )),
+            VideoInput::Dxgi { adapter, output } => Some((
+                format!(
+                    "ddagrab=output_idx={output}:framerate={}:draw_mouse={}",
+                    settings.fps,
+                    u8::from(settings.cursor)
+                ),
+                *adapter,
+                CaptureMode::Dxgi,
+            )),
+            _ => None,
+        };
+        let progress = Arc::new(CaptureProgress::default());
+        let mut session = Self {
+            process: None,
+            native_video: None,
+            audio,
+            directory,
+            settings: settings.clone(),
+            segments: Vec::new(),
+            buffer_from: 0,
+            pruned_before: 0,
+            retired: VecDeque::new(),
+            progress: Arc::clone(&progress),
+            encoder: plan.encoder,
+            mode: None,
+            reset_at: 0,
+            level: None,
+            stop_at: None,
+        };
+        let native_input = match &plan.input {
+            VideoInput::Gdi(display) => Some((
+                format!(
+                    r"movie=filename=desktop:format_name=gdigrab:format_opts='framerate={}\:draw_mouse={}\:offset_x={}\:offset_y={}\:video_size={}x{}'",
+                    settings.fps,
+                    u8::from(settings.cursor),
+                    display.x,
+                    display.y,
+                    display.width,
+                    display.height
+                ),
+                None,
+                CaptureMode::Gdi,
+            )),
+            _ => hardware,
+        };
+        if let Some((filter, adapter, mode)) = native_input
+            && let Some(library) = ffmpeg_native::library()
+        {
+            let pixel_format = if plan.encoder == Encoder::Intel {
+                "nv12"
+            } else {
+                "yuv420p"
+            };
+            let graph = if matches!(mode, CaptureMode::Gdi) {
+                format!("{filter},{filter_clock},{software_video},format={pixel_format}[v]")
+            } else if direct {
+                format!("{filter},{filter_clock}[v]")
+            } else {
+                format!(
+                    "{filter},{filter_clock},hwdownload,format=bgra,{software_video},format={pixel_format}[v]"
+                )
+            };
+            let mut frames = 0;
+            let mut rate = (Instant::now(), 0);
+            session.native_video = Some(library.video(
+                ffmpeg_native::VideoConfig {
+                    graph,
+                    encoder: plan.encoder.ffmpeg(),
+                    adapter,
+                    directory: Arc::clone(&session.directory),
+                    fps: settings.fps,
+                    bitrate: settings.bitrate,
+                    list_size: settings.seconds.div_ceil(SEGMENT) + 8,
+                    segment_seconds: SEGMENT,
+                },
+                move |micros| {
+                    progress.micros.store(micros, Ordering::Relaxed);
+                    frames += 1;
+                    progress.frames.store(frames, Ordering::Relaxed);
+                    let interval = rate.0.elapsed();
+                    if interval >= Duration::from_secs(1) {
+                        progress.fps.store(
+                            ((frames - rate.1) as f64 / interval.as_secs_f64()).round() as u16,
+                            Ordering::Relaxed,
+                        );
+                        rate = (Instant::now(), frames);
+                    }
+                },
+            )?);
+            session.mode = Some(mode);
+            diagnostics::record(
+                "capture",
+                format_args!(
+                    "Embedded FFmpeg video started: mode={mode:?}, encoder={:?}",
+                    plan.encoder
+                ),
+            );
+            return Ok(session);
+        }
         if let VideoInput::Dxgi {
             adapter: Some(adapter),
             ..
@@ -346,9 +472,9 @@ impl Session {
         }
         let mut hardware_input = |filter: String, mode| {
             let filter = if direct {
-                format!("{filter}[v]")
+                format!("{filter},{filter_clock}[v]")
             } else {
-                format!("{filter},hwdownload,format=bgra,{software_video}[v]")
+                format!("{filter},{filter_clock},hwdownload,format=bgra,{software_video}[v]")
             };
             cmd.args(["-filter_complex", &filter]);
             Some(mode)
@@ -404,64 +530,6 @@ impl Session {
             }
         };
         let filter_input = matches!(mode, Some(CaptureMode::Dxgi | CaptureMode::Wgc));
-        if let Some(feed) = &audio {
-            let apps = settings.applications();
-            let layout = if apps.is_empty() {
-                "quad".to_owned()
-            } else {
-                format!("{}C", feed.channels)
-            };
-            cmd.args([
-                "-f",
-                "s16le",
-                "-ar",
-                "48000",
-                "-ac",
-                &feed.channels.to_string(),
-                "-channel_layout",
-                &layout,
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-i",
-                &feed.name,
-            ]);
-            let track_count = settings.active_tracks().count();
-            let audio_source = if filter_input { "[0:a:0]" } else { "[1:a:0]" };
-            let mut filter = String::new();
-            if track_count > 1 {
-                let outputs = (0..track_count)
-                    .map(|index| format!("[s{index}]"))
-                    .collect::<String>();
-                filter.push_str(&format!("{audio_source}asplit={track_count}{outputs};"));
-            }
-            for (index, (track, system, microphone)) in settings.active_tracks().enumerate() {
-                let system = f64::from(if system { settings.system_volume } else { 0 }) / 100.0;
-                let mic = f64::from(if microphone {
-                    settings.microphone_volume
-                } else {
-                    0
-                }) / 100.0;
-                if index != 0 {
-                    filter.push(';');
-                }
-                let input = if track_count == 1 {
-                    audio_source.into()
-                } else {
-                    format!("[s{index}]")
-                };
-                filter.push_str(&input);
-                let app = track.application.as_ref().and_then(|path| {
-                    apps.iter()
-                        .position(|app| app.eq_ignore_ascii_case(path))
-                        .map(|index| 4 + index * 2)
-                });
-                filter.push_str(&audio_route(system, mic, app));
-                filter.push_str(&format!("[a{index}]"));
-            }
-            cmd.args(["-filter_complex", &filter]);
-        }
         cmd.args([
             "-map",
             if filter_input { "[v]" } else { "0:v:0" },
@@ -470,7 +538,7 @@ impl Session {
         ]);
         if !direct {
             if !filter_input {
-                cmd.args(["-vf", &software_video]);
+                cmd.args(["-vf", &format!("{filter_clock},{software_video}")]);
             }
             cmd.args([
                 "-pix_fmt",
@@ -481,24 +549,7 @@ impl Session {
                 },
             ]);
         }
-        for (index, (track, _, _)) in settings.active_tracks().enumerate() {
-            cmd.args([
-                "-map",
-                &format!("[a{index}]"),
-                &format!("-metadata:s:a:{index}"),
-                &format!("title={}", track.name),
-                &format!("-disposition:a:{index}"),
-                if index == 0 { "default" } else { "0" },
-            ]);
-        }
-        cmd.args([
-            "-c:a",
-            "aac",
-            "-b:a",
-            &format!("{}k", settings.audio_bitrate),
-            "-c:v",
-            plan.encoder.ffmpeg(),
-        ]);
+        cmd.args(["-c:v", plan.encoder.ffmpeg()]);
         match plan.encoder {
             Encoder::Cpu => cmd.args([
                 "-preset",
@@ -565,7 +616,7 @@ impl Session {
             "segment",
             "-segment_time",
             &period,
-            // AAC packets can cross a video keyframe. Keep the same clock in every file.
+            // Keep the same clock in every segment for alignment with the independent audio.
             "-segment_format_options",
             "mpegts_copyts=1:mpegts_flags=+initial_discontinuity",
             "-segment_time_delta",
@@ -583,15 +634,13 @@ impl Session {
         diagnostics::record(
             "capture",
             format_args!(
-                "FFmpeg started: pid={}, mode={mode:?}, encoder={:?}, target_fps={}, audio_channels={}, executable={}",
+                "Video FFmpeg started: pid={}, mode={mode:?}, encoder={:?}, target_fps={}, executable={}",
                 process.child.id(),
                 plan.encoder,
                 settings.fps,
-                audio.as_ref().map_or(0, |feed| feed.channels),
                 settings.ffmpeg.display()
             ),
         );
-        let progress = Arc::new(CaptureProgress::default());
         let pipe = process
             .child
             .stdout
@@ -629,22 +678,9 @@ impl Session {
                     }
                 }
             })?;
-        Ok(Self {
-            process: Some(process),
-            audio,
-            directory,
-            settings: settings.clone(),
-            segments: Vec::new(),
-            buffer_from: 0,
-            pruned_before: 0,
-            retired: VecDeque::new(),
-            progress,
-            encoder: plan.encoder,
-            mode,
-            reset_at: 0,
-            level: None,
-            stop_at: None,
-        })
+        session.process = Some(process);
+        session.mode = mode;
+        Ok(session)
     }
 
     fn reset_buffer(&mut self) {
@@ -723,8 +759,23 @@ impl Session {
     }
 
     fn tick(&mut self, pinned: Option<&Range<u32>>) -> Result<()> {
-        self.level = self.audio.as_ref().map(Feed::take_level);
+        if let Some(audio) = &mut self.audio {
+            audio.tick();
+            self.level = audio.level();
+        }
         let mut finished = None;
+        if let Some(result) = self
+            .native_video
+            .as_mut()
+            .and_then(ffmpeg_native::Task::finished)
+        {
+            self.native_video.take();
+            if let Some(audio) = &mut self.audio {
+                audio.stop();
+            }
+            self.read_index(pinned)?;
+            return result.context("Запись через встроенный FFmpeg прервалась");
+        }
         if let Some(process) = &mut self.process {
             if let Some(status) = process.child.try_wait()? {
                 let stderr = log_tail(&self.directory.path().join("capture.log"));
@@ -747,28 +798,13 @@ impl Session {
                 );
                 self.process.take();
                 finished = Some(true);
-            } else if self.stop_at.is_none()
-                && let Some(audio) = &mut self.audio
-                && let Err(error) = audio.check()
-            {
-                let stderr = log_tail(&self.directory.path().join("capture.log"));
-                diagnostics::record(
-                    "audio",
-                    format_args!(
-                        "Audio pipe ended: pid={}, recorded={}s, error={error:#}, ffmpeg stderr={stderr}",
-                        process.child.id(),
-                        self.progress.micros.load(Ordering::Relaxed) / 1_000_000
-                    ),
-                );
-                if self.progress.frames.load(Ordering::Relaxed) == 0 {
-                    return Err(error);
-                }
-                self.audio.take();
             }
         }
         if let Some(success) = finished {
             self.process.take();
-            self.audio.take();
+            if let Some(audio) = &mut self.audio {
+                audio.stop();
+            }
             self.read_index(pinned)?;
             if !success {
                 bail!(
@@ -776,9 +812,7 @@ impl Session {
                     log_tail(&self.directory.path().join("capture.log"))
                 );
             }
-        } else if self.process.is_some()
-            || self.buffer_from > self.pruned_before
-            || !self.retired.is_empty()
+        } else if self.active() || self.buffer_from > self.pruned_before || !self.retired.is_empty()
         {
             self.read_index(pinned)?;
         }
@@ -786,6 +820,10 @@ impl Session {
     }
 
     fn stop(&mut self) -> Result<()> {
+        if let Some(task) = &self.native_video {
+            task.stop();
+            self.stop_at.get_or_insert_with(Instant::now);
+        }
         if let Some(process) = &mut self.process
             && self.stop_at.is_none()
         {
@@ -800,7 +838,7 @@ impl Session {
     }
 }
 
-fn audio_route(system: f64, mic: f64, app: Option<usize>) -> String {
+pub fn audio_route(system: f64, mic: f64, app: Option<usize>) -> String {
     if let Some(app) = app {
         return format!("pan=stereo|c0=c{app}|c1=c{}", app + 1);
     }
@@ -818,6 +856,12 @@ struct ExportJob {
     pinned: Range<u32>,
 }
 
+struct ClipAudio {
+    start: f64,
+    end: f64,
+    snapshot: Option<Snapshot>,
+}
+
 fn start_export(session: &Session, codec: ExportCodec) -> Result<ExportJob> {
     let segments = &session.segments[clip_start(&session.segments, session.settings.seconds)..];
     let first = segments.first().context("В буфере пока нет записи.")?;
@@ -828,11 +872,19 @@ fn start_export(session: &Session, codec: ExportCodec) -> Result<ExportJob> {
     let mut settings = session.settings.clone();
     settings.export_codec = codec;
     let encoder = session.encoder;
+    let audio = ClipAudio {
+        start: first.start,
+        end: last.end,
+        snapshot: session
+            .audio
+            .as_ref()
+            .and_then(|audio| audio.snapshot(first.start, last.end)),
+    };
     let (result, receiver) = mpsc::channel();
     thread::Builder::new()
         .name("rewind-export".into())
         .spawn(move || {
-            let _ = result.send(mux_clip(&working, &settings, encoder, &chunks));
+            let _ = result.send(mux_clip(&working, &settings, encoder, &chunks, Some(audio)));
         })?;
     Ok(ExportJob {
         result: receiver,
@@ -872,13 +924,9 @@ fn export_video_options(cmd: &mut Command, name: &str, bitrate: u32) {
     }
 }
 
-fn export_encoder(
-    settings: &Settings,
-    preferred: Encoder,
-    log: &Path,
-) -> Result<Option<&'static str>> {
-    let (hardware, software): (Option<_>, &[_]) = match settings.export_codec {
-        ExportCodec::H264 => return Ok(None),
+fn export_encoders(codec: ExportCodec, preferred: Encoder) -> impl Iterator<Item = &'static str> {
+    let (hardware, software): (Option<_>, &[_]) = match codec {
+        ExportCodec::H264 => (None, &[]),
         ExportCodec::Hevc => (
             match preferred {
                 Encoder::Nvidia => Some("hevc_nvenc"),
@@ -898,7 +946,18 @@ fn export_encoder(
             &["libsvtav1", "libaom-av1"],
         ),
     };
-    for name in hardware.into_iter().chain(software.iter().copied()) {
+    hardware.into_iter().chain(software.iter().copied())
+}
+
+fn export_encoder(
+    settings: &Settings,
+    preferred: Encoder,
+    log: &Path,
+) -> Result<Option<&'static str>> {
+    if settings.export_codec == ExportCodec::H264 {
+        return Ok(None);
+    }
+    for name in export_encoders(settings.export_codec, preferred) {
         let mut probe = command(&settings.ffmpeg);
         probe
             .stdin(Stdio::null())
@@ -933,8 +992,10 @@ fn mux_clip(
     settings: &Settings,
     preferred: Encoder,
     chunks: &[u32],
+    audio: Option<ClipAudio>,
 ) -> Result<PathBuf> {
-    let mut list = File::create(working.join("clip.list"))?;
+    let playlist = working.join("clip.list");
+    let mut list = File::create(&playlist)?;
     for &index in chunks {
         writeln!(list, "{}", filename(index))?;
     }
@@ -950,6 +1011,57 @@ fn mux_clip(
         "Replay-{}.mp4",
         chrono::Local::now().format("%Y-%m-%d_%H-%M-%S-%3f")
     ));
+    let start = audio.as_ref().map(|audio| {
+        if audio.start == 0.0 {
+            first_video_time(&working.join(filename(chunks[0]))).unwrap_or(audio.start)
+        } else {
+            audio.start
+        }
+    });
+    let snapshot = audio
+        .as_ref()
+        .and_then(|audio| audio.snapshot.as_ref())
+        .map(|snapshot| {
+            let mut file = Builder::new()
+                .prefix("audio-")
+                .suffix(".mp4")
+                .tempfile_in(working)?;
+            snapshot.write(file.as_file_mut())?;
+            Ok::<_, anyhow::Error>(file)
+        })
+        .transpose()?;
+    if let Some(library) = ffmpeg_native::library()
+        && let (Some(audio), Some(start)) = (&audio, start)
+    {
+        library
+            .mux(
+                chunks.iter().map(|&index| working.join(filename(index))),
+                file.path(),
+                ffmpeg_native::ExportConfig {
+                    audio: audio
+                        .snapshot
+                        .as_ref()
+                        .zip(snapshot.as_ref())
+                        .map(|(part, file)| (file.path(), part.start - start)),
+                    duration: (audio.end - start).max(0.001),
+                    video_bitrate: settings.bitrate,
+                    audio_bitrate: settings.audio_bitrate,
+                    encoders: &mut export_encoders(settings.export_codec, preferred),
+                    titles: &mut settings
+                        .active_tracks()
+                        .map(|(track, _, _)| track.name.as_str()),
+                },
+            )
+            .context("Не удалось сохранить клип")?;
+        diagnostics::record(
+            "export",
+            format_args!(
+                "Embedded FFmpeg saved {} clip",
+                settings.export_codec.label()
+            ),
+        );
+        return finish_clip(file, destination);
+    }
     let log = working.join("export.log");
     let encoder = export_encoder(settings, preferred, &log)?;
     let mut cmd = command(&settings.ffmpeg);
@@ -967,13 +1079,63 @@ fn mux_clip(
             "file,concatf",
             "-i",
             "concatf:clip.list",
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-c:a",
-            "copy",
         ]);
+    let mut audio_maps = Vec::new();
+    if let (Some(audio), Some(start)) = (audio, start) {
+        let count = settings.active_tracks().count();
+        if count > 0 {
+            let duration = (audio.end - start).max(0.001);
+            let mut copy = false;
+            if let (Some(file), Some(audio)) = (&snapshot, audio.snapshot) {
+                let trim = (start - audio.start).max(0.0);
+                copy = audio.start <= start && audio.end >= start + duration;
+                if copy {
+                    cmd.args([
+                        "-ss",
+                        &format!("{trim:.6}"),
+                        "-t",
+                        &format!("{duration:.6}"),
+                        "-i",
+                    ])
+                    .arg(file.path());
+                    audio_maps.push("1:a".into());
+                } else {
+                    cmd.arg("-i").arg(file.path());
+                    let delay = ((audio.start - start).max(0.0) * 48_000.0).round() as u64;
+                    let filters: Vec<_> = (0..count).map(|index| format!(
+                        "[1:a:{index}]atrim=start={trim:.6},asetpts=PTS-STARTPTS,adelay={delay}S:all=1,apad=whole_dur={duration:.6},atrim=duration={duration:.6}[a{index}]"
+                    )).collect();
+                    cmd.args(["-filter_complex", &filters.join(";")]);
+                    audio_maps.extend((0..count).map(|index| format!("[a{index}]")));
+                }
+            } else {
+                cmd.args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("anullsrc=r=48000:cl=stereo:d={duration:.6}"),
+                ]);
+                audio_maps.resize(count, "1:a:0".into());
+            }
+            if copy {
+                cmd.args(["-c:a", "copy"]);
+            } else {
+                cmd.args([
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    &format!("{}k", settings.audio_bitrate),
+                ]);
+            }
+        }
+    } else {
+        audio_maps.push("0:a?".into());
+        cmd.args(["-c:a", "copy"]);
+    }
+    cmd.args(["-map", "0:v:0"]);
+    for map in audio_maps {
+        cmd.args(["-map", &map]);
+    }
     if let Some(encoder) = encoder {
         export_video_options(&mut cmd, encoder, settings.bitrate);
         cmd.args(["-fps_mode:v", "vfr"]);
@@ -998,12 +1160,48 @@ fn mux_clip(
         "Не удалось сохранить клип. {}",
         log_tail(&log)
     );
+    finish_clip(file, destination)
+}
+
+fn finish_clip(file: tempfile::NamedTempFile, destination: PathBuf) -> Result<PathBuf> {
     file.as_file()
         .sync_all()
         .context("Не удалось сбросить клип на диск")?;
     file.persist_noclobber(&destination)
         .with_context(|| format!("Не удалось записать клип в {}", destination.display()))?;
     Ok(destination)
+}
+
+fn first_video_time(path: &Path) -> Option<f64> {
+    // The segment CSV reports zero for the first chunk even when its first frame starts later.
+    // Read the timestamp of its first video PES packet. The segment muxer keeps the input PTS.
+    let mut input = BufReader::new(File::open(path).ok()?);
+    let mut packet = [0; 188];
+    for _ in 0..128 {
+        input.read_exact(&mut packet).ok()?;
+        if packet[0] != 0x47 || packet[1] & 0x40 == 0 || packet[3] & 0x10 == 0 {
+            continue;
+        }
+        let start = if packet[3] & 0x20 != 0 {
+            5 + usize::from(packet[4])
+        } else {
+            4
+        };
+        if let Some(pes) = packet.get(start..start + 14)
+            && pes[..3] == [0, 0, 1]
+            && pes[3] & 0xf0 == 0xe0
+            && pes[7] & 0x80 != 0
+        {
+            let [a, b, c, d, e] = pes[9..14].try_into().ok()?;
+            let pts = (u64::from(a & 0x0e) << 29)
+                | (u64::from(b) << 22)
+                | (u64::from(c & 0xfe) << 14)
+                | (u64::from(d) << 7)
+                | u64::from(e >> 1);
+            return Some(pts as f64 / 90_000.0);
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -1116,7 +1314,7 @@ impl Recorder {
             && self
                 .session
                 .as_ref()
-                .is_none_or(|session| session.process.is_none())
+                .is_none_or(|session| !session.active())
     }
 
     pub fn save(&mut self, codec: ExportCodec) -> Result<bool> {
@@ -1125,7 +1323,14 @@ impl Recorder {
         }
         let session = self.session.as_ref().context("Сначала включите буфер.")?;
         self.error = None;
-        if session.process.is_some() {
+        if session.active()
+            || session.segments.last().is_some_and(|last| {
+                session
+                    .audio
+                    .as_ref()
+                    .is_some_and(|audio| !audio.ready_through(last.end))
+            })
+        {
             self.saving = Some((
                 session.segments.last().map(|segment| segment.index),
                 Instant::now() + Duration::from_secs(5),
@@ -1151,12 +1356,15 @@ impl Recorder {
 
     fn update(&mut self, report_capture_error: impl FnOnce(&str)) -> Result<bool> {
         if let Some(session) = &mut self.session {
-            let was_recording = session.process.is_some();
+            let was_recording = session.active();
             if let Err(mut error) = session.tick(self.export.as_ref().map(|export| &export.pinned))
             {
                 diagnostics::record("capture", format_args!("Recording error: {error:#}"));
                 session.process.take();
-                session.audio.take();
+                session.native_video.take();
+                if let Some(audio) = &mut session.audio {
+                    audio.stop();
+                }
                 let fallback = session.progress.frames.load(Ordering::Relaxed) == 0
                     && session.stop_at.is_none()
                     && !self.plans.is_empty();
@@ -1200,9 +1408,13 @@ impl Recorder {
         }
         if let Some(session) = &mut self.session
             && let Some((last, deadline, codec)) = self.saving
-            && (session.process.is_none()
-                || session.segments.last().map(|segment| segment.index) > last
-                || Instant::now() >= deadline)
+            && (session.segments.last().is_some_and(|segment| {
+                (!session.active() || Some(segment.index) > last)
+                    && session
+                        .audio
+                        .as_ref()
+                        .is_none_or(|audio| audio.ready_through(segment.end))
+            }) || Instant::now() >= deadline)
         {
             self.saving = None;
             self.export = Some(start_export(session, codec)?);
@@ -1230,7 +1442,7 @@ impl Recorder {
             };
         };
         let recorded = session.recorded();
-        let phase = if session.process.is_none() {
+        let phase = if !session.active() {
             "idle"
         } else if session.stop_at.is_some() {
             "stopping"
@@ -1362,6 +1574,89 @@ mod tests {
             .max()
             .context("Missing test samples")?;
         assert!((31_000..=32_150).contains(&peak), "mixed peak={peak}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and suspends the test video encoder"]
+    fn audio_buffer_advances_while_video_encoder_is_suspended() -> Result<()> {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtSuspendProcess(process: HANDLE) -> i32;
+            fn NtResumeProcess(process: HANDLE) -> i32;
+        }
+
+        let root = tempfile::tempdir_in(std::env::current_dir()?.join("target"))?;
+        let settings = Settings {
+            seconds: 10,
+            bitrate: 1500,
+            ffmpeg: crate::ffmpeg::find(&PathBuf::new(), root.path()).context("FFmpeg missing")?,
+            output: root.path().join("clips"),
+            ..Settings::default()
+        };
+        let mut recorder = Recorder::default();
+        recorder.start(root.path(), &settings, &[], true)?;
+        until(&mut recorder, |r| r.status().recorded >= 2)?;
+        let session = recorder.session.as_ref().context("Missing session")?;
+        let video_id = session
+            .process
+            .as_ref()
+            .context("Missing video FFmpeg")?
+            .child
+            .id();
+        let handle = unsafe {
+            OwnedHandle::from_raw_handle(OpenProcess(PROCESS_SUSPEND_RESUME, false, video_id)?.0)
+        };
+        let handle = HANDLE(handle.as_raw_handle());
+        ensure!(
+            unsafe { NtSuspendProcess(handle) } >= 0,
+            "Could not suspend the test video encoder"
+        );
+        let before = recorder.status().recorded;
+        let buffered = until(&mut recorder, |r| {
+            r.session
+                .as_ref()
+                .and_then(|session| session.audio.as_ref())
+                .is_some_and(|audio| audio.ready_through((before + 5) as f64))
+        });
+        let after = recorder.status().recorded;
+        ensure!(
+            unsafe { NtResumeProcess(handle) } >= 0,
+            "Could not resume the test video encoder"
+        );
+        buffered?;
+        assert!(
+            after <= before + 1,
+            "Video should not have advanced while suspended"
+        );
+        assert_eq!(recorder.status().phase, "recording");
+        until(&mut recorder, |r| r.status().recorded > before + 2)?;
+        assert!(recorder.save(ExportCodec::H264)?);
+        assert_eq!(
+            until(&mut recorder, |r| r.last.is_some())?,
+            Some(SaveOutcome::Saved)
+        );
+        let audio = command(&settings.ffmpeg)
+            .args(["-v", "error", "-ss", "1", "-i"])
+            .arg(recorder.last.as_deref().context("Missing replay")?)
+            .args([
+                "-map", "0:a:0", "-t", "3", "-ac", "1", "-f", "s16le", "pipe:1",
+            ])
+            .output()?;
+        ensure!(
+            audio.status.success(),
+            "{}",
+            String::from_utf8_lossy(&audio.stderr)
+        );
+        assert!(audio.stdout.len() >= 48_000 * 2 * 3 - 2048);
+        assert!(
+            audio
+                .stdout
+                .chunks(9_600)
+                .all(|block| block.iter().any(|&byte| byte != 0))
+        );
         Ok(())
     }
 
@@ -1694,7 +1989,7 @@ mod tests {
                 (ExportCodec::Av1, "av1"),
             ] {
                 settings.export_codec = codec;
-                let clip = mux_clip(temp.path(), &settings, preferred, &[0, 1])?;
+                let clip = mux_clip(temp.path(), &settings, preferred, &[0, 1], None)?;
                 let probe = command(Path::new("ffprobe.exe"))
                     .args(["-v", "error", "-show_streams", "-of", "json"])
                     .arg(&clip)

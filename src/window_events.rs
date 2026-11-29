@@ -1,14 +1,22 @@
 use std::cell::RefCell;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use anyhow::{Result, ensure};
+use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, GetLastError, HANDLE,
+    HINSTANCE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::PtInRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetWindowRect, HC_ACTION, HHOOK, HWND_BROADCAST, IsWindowVisible,
@@ -16,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_MOUSE_LL, WM_CLOSE, WM_HOTKEY, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
     WM_XBUTTONDOWN,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::AppEvent;
 
@@ -95,6 +103,50 @@ unsafe extern "system" fn outside_click(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 fn show_message() -> u32 {
     static SHOW: OnceLock<u32> = OnceLock::new();
     *SHOW.get_or_init(|| unsafe { RegisterWindowMessageW(w!("Rewind.ShowMain")) })
+}
+
+pub fn lock_profile(directory: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(directory.join("rewind.lock"))
+}
+
+pub fn profile_is_locked(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32)
+}
+
+pub struct ShutdownRequest(OwnedHandle);
+
+impl ShutdownRequest {
+    pub fn listen(directory: &Path) -> Result<Self> {
+        let name = shutdown_event_name(directory);
+        let event = unsafe { CreateEventW(None, false, false, &name)? };
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(event.0) }))
+    }
+
+    pub fn take(&self) -> bool {
+        (unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), 0) }) == WAIT_OBJECT_0
+    }
+
+    pub fn send(directory: &Path) -> Result<bool> {
+        let name = shutdown_event_name(directory);
+        let event = match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &name) } {
+            Ok(event) => event,
+            Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let event = unsafe { OwnedHandle::from_raw_handle(event.0) };
+        unsafe { SetEvent(HANDLE(event.as_raw_handle()))? };
+        Ok(true)
+    }
+}
+
+fn shutdown_event_name(directory: &Path) -> HSTRING {
+    let key = Sha256::digest(directory.as_os_str().as_encoded_bytes());
+    HSTRING::from(format!("Local\\Rewind.Replay.Quit.{key:x}"))
 }
 
 pub fn single_instance(show_existing: bool) -> Result<Option<OwnedHandle>> {

@@ -2,7 +2,6 @@ name: Deploy
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -42,22 +41,48 @@ jobs:
       - name: Test
         run: cargo +1.90.0 test --locked
 
-      - name: Build Rewind.exe
+      - name: Download FFmpeg SDK
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg-9.1-full_build-shared.7z'
+          curl.exe --fail --location --retry 3 --output $archive 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.7z'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($sha256 -ne '6BC6F09CD4379ED914489728044C1E0115861A9D47F7A1C07D71B8BEC02708D7') {
+            throw 'The FFmpeg SDK checksum does not match.'
+          }
+          7z x $archive "-o$env:RUNNER_TEMP" -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "REWIND_FFMPEG_SDK=$(Join-Path $env:RUNNER_TEMP 'ffmpeg-9.1-full_build-shared')" >> $env:GITHUB_ENV
+
+      - name: Build Rewind installer
         run: |
           cargo +1.90.0 build --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Copy-Item -LiteralPath target/release/rewind.exe -Destination dist/Rewind.exe
+          $pack = Start-Process -FilePath target/release/rewind.exe -ArgumentList '--make-installer', 'dist/Rewind.exe' -WindowStyle Hidden -Wait -PassThru -RedirectStandardError dist/package-error.txt
+          if ($pack.ExitCode -ne 0) {
+            Get-Content dist/package-error.txt
+            exit $pack.ExitCode
+          }
+
+      - name: Build Rewind portable archive
+        run: |
+          $portable = New-Item -ItemType Directory -Path dist/portable -Force
+          $exe = Join-Path $portable.FullName 'Rewind.exe'
+          Copy-Item -LiteralPath target/release/rewind.exe -Destination $exe -Force
+          Compress-Archive -LiteralPath $exe, 'target/release/ffmpeg-native' -DestinationPath dist/Rewind-portable.zip -Force
 
       - uses: actions/upload-artifact@v6
         with:
           name: Rewind-windows-x64
-          path: dist/Rewind.exe
+          path: |
+            dist/Rewind.exe
+            dist/Rewind-portable.zip
           if-no-files-found: error
 
   release:
     name: Publish release
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: windows
     runs-on: windows-2025
     permissions:
@@ -68,23 +93,33 @@ jobs:
           name: Rewind-windows-x64
           path: dist
 
-      - name: Publish Rewind.exe
+      - name: Publish Rewind packages
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           $tag = $env:GITHUB_REF_NAME
+          # v0.6.1 downloads the installer at the fixed name Rewind.exe.
           $exe = Get-Item -LiteralPath dist/Rewind.exe
+          $portable = Get-Item -LiteralPath dist/Rewind-portable.zip
           $manifest = @{
+            asset = $exe.Name
             size = $exe.Length
             sha256 = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            portable = @{
+              asset = $portable.Name
+              size = $portable.Length
+              sha256 = (Get-FileHash -LiteralPath $portable.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
           } | ConvertTo-Json -Compress
           Set-Content -LiteralPath dist/manifest.json -Value $manifest -Encoding ascii
+          $assets = @('dist/Rewind.exe', 'dist/Rewind-portable.zip', 'dist/manifest.json')
           gh release view $tag --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/Rewind.exe dist/manifest.json --clobber
+            gh release upload $tag @assets --clobber
           } else {
-            $notes = "[Changelog]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$tag/CHANGELOG.md)"
-            gh release create $tag dist/Rewind.exe dist/manifest.json --verify-tag --title "Rewind $tag" --notes $notes
+            $source = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$tag"
+            $notes = "[История изменений]($source/CHANGELOG.md) | [Changelog]($source/CHANGELOG.en.md)"
+            gh release create $tag @assets --verify-tag --title "Rewind $tag" --notes $notes
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
