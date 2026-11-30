@@ -2,6 +2,12 @@
 
 [Русский](CHANGELOG.md)
 
+## 0.7.1
+
+- Rewind automatically captures fullscreen apps directly on the selected display to reduce frame drops in recordings. When you return to the desktop, recording continues in the same buffer.
+- Automatic capture preserves the appearance of the system cursor.
+- The FPS indicator shows how often new frames arrive during hardware capture.
+
 ## 0.7.0
 
 - The installer lets you choose a folder. Updates include the app and its libraries. You can keep your settings when uninstalling.

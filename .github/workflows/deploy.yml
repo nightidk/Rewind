@@ -43,22 +43,27 @@ jobs:
 
       - name: Download FFmpeg SDK
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg-9.1-full_build-shared.7z'
-          curl.exe --fail --location --retry 3 --output $archive 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.7z'
+          $sdk = 'ffmpeg-N-128227-g4811625b5f-win64-gpl-shared'
+          $archive = Join-Path $env:RUNNER_TEMP "$sdk.zip"
+          curl.exe --fail --location --retry 3 --output $archive "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/$sdk.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $sha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
-          if ($sha256 -ne '6BC6F09CD4379ED914489728044C1E0115861A9D47F7A1C07D71B8BEC02708D7') {
+          if ($sha256 -ne '3B1A38912999DA560D048CCD91590C7E04DC73B75E478300C1053DCE8B0689A6') {
             throw 'The FFmpeg SDK checksum does not match.'
           }
-          7z x $archive "-o$env:RUNNER_TEMP" -y
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "REWIND_FFMPEG_SDK=$(Join-Path $env:RUNNER_TEMP 'ffmpeg-9.1-full_build-shared')" >> $env:GITHUB_ENV
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          "REWIND_FFMPEG_SDK=$(Join-Path $env:RUNNER_TEMP $sdk)" >> $env:GITHUB_ENV
 
       - name: Build Rewind installer
         run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & (Join-Path $visualStudio 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           cargo +1.90.0 build --release --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
+          & "$env:REWIND_FFMPEG_SDK/bin/ffmpeg.exe" -version | Set-Content -LiteralPath dist/FFmpeg-buildconf.txt -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $pack = Start-Process -FilePath target/release/rewind.exe -ArgumentList '--make-installer', 'dist/Rewind.exe' -WindowStyle Hidden -Wait -PassThru -RedirectStandardError dist/package-error.txt
           if ($pack.ExitCode -ne 0) {
             Get-Content dist/package-error.txt
@@ -78,6 +83,7 @@ jobs:
           path: |
             dist/Rewind.exe
             dist/Rewind-portable.zip
+            dist/FFmpeg-buildconf.txt
           if-no-files-found: error
 
   release:
@@ -113,13 +119,17 @@ jobs:
             }
           } | ConvertTo-Json -Compress
           Set-Content -LiteralPath dist/manifest.json -Value $manifest -Encoding ascii
-          $assets = @('dist/Rewind.exe', 'dist/Rewind-portable.zip', 'dist/manifest.json')
+          $assets = @('dist/Rewind.exe', 'dist/Rewind-portable.zip', 'dist/manifest.json', 'dist/FFmpeg-buildconf.txt')
           gh release view $tag --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber
           } else {
             $source = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$tag"
-            $notes = "[История изменений]($source/CHANGELOG.md) | [Changelog]($source/CHANGELOG.en.md)"
+            $notes = @"
+          [История изменений]($source/CHANGELOG.md) | [Changelog]($source/CHANGELOG.en.md)
+
+          [Rewind source]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$tag) | [FFmpeg source and build recipe]($source/docs/ffmpeg-source.md)
+          "@
             gh release create $tag @assets --verify-tag --title "Rewind $tag" --notes $notes
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

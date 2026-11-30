@@ -231,11 +231,17 @@ function displayPath(path) {
 
 function mode() {
   const automatic = field("automatic_capture").checked;
-  const dxgi = !automatic && field("mode").value === "dxgi";
+  const capture = field("mode").value;
+  const dxgi = !automatic && capture === "dxgi";
   $("#mode-field").hidden = automatic;
   $("#encoder-field").hidden = automatic;
   $("#dxgi-field").hidden = !dxgi;
   $("#gdi-field").hidden = dxgi;
+}
+
+function captureSize(config) {
+  if (!config.native_resolution) return config.width + " × " + config.height;
+  return t("Как у экрана");
 }
 
 function resolutionMode() {
@@ -501,7 +507,7 @@ window.rewind = {
     all("option[data-message]").forEach((option) => { option.textContent = t(option.dataset.message); });
     all("option[data-primary]").forEach((option) => { option.textContent = option.dataset.primary + " · " + t("Основной"); });
     if (settings) {
-      onText("#summary-size", settings.native_resolution ? t("Как у экрана") : settings.width + " × " + settings.height);
+      onText("#summary-size", captureSize(settings));
       storage();
     }
     if (!last) onText("#last-file", t("Сохранённые повторы появятся здесь"));
@@ -577,7 +583,7 @@ window.rewind = {
     this.detectedFfmpeg(config.detected_ffmpeg);
     storage();
     onText("#function-key", "F" + settings.shortcut);
-    onText("#summary-size", settings.native_resolution ? t("Как у экрана") : settings.width + " × " + settings.height);
+    onText("#summary-size", captureSize(settings));
     onText("#summary-fps", settings.fps + " FPS");
     onText("#summary-encoder", settings.automatic_capture ? t("Автовыбор") : "H.264 · " + encoders[settings.encoder]);
     onText("#summary-tracks", String(activeTracks(settings.tracks, settings.system_device, settings.microphone_device)));

@@ -13,7 +13,7 @@
 ## Что умеет
 
 - Кольцевой буфер от 10 секунд до 30 минут. По умолчанию он хранит последние пять минут.
-- Захват экрана через DXGI или GDI с настройками разрешения, FPS и битрейта. При наличии поддержки используются NVIDIA NVENC, AMD AMF или Intel Quick Sync.
+- Автоматическое переключение между рабочим столом и полноэкранным приложением на выбранном мониторе в одном буфере. Настраиваются разрешение, FPS и битрейт. При наличии поддержки используются NVIDIA NVENC, AMD AMF или Intel Quick Sync.
 - До десяти аудиодорожек из системного звука, микрофона и отдельных приложений. Захват звука приложений доступен в Windows 10 версии 2004 и новее, а также в Windows 11.
 - Экспорт H.264, H.265 или AV1. H.264 сохраняется без перекодирования видео.
 - Управление записью из трея и полноэкранного оверлея. Уведомления о запуске, остановке, сохранении и ошибках.
@@ -58,10 +58,10 @@
 cargo build --release --locked
 ```
 
-Для сборки установщика укажите папку распакованного FFmpeg 9.1 Full Shared с каталогами `bin`, `include` и `lib`.
+Для сборки установщика укажите папку распакованного FFmpeg Shared SDK для Windows x64 с каталогами `bin`, `include` и `lib`. [Сборка FFmpeg](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-10-31-12-59)
 
 ```powershell
-$env:REWIND_FFMPEG_SDK = 'C:\SDK\ffmpeg-9.1-full_build-shared'
+$env:REWIND_FFMPEG_SDK = 'C:\SDK\ffmpeg-N-128227-g4811625b5f-win64-gpl-shared'
 cargo build --release --locked
 Start-Process -FilePath target/release/rewind.exe -ArgumentList '--make-installer', 'dist/Rewind.exe' -Wait
 ```
@@ -79,5 +79,9 @@ cargo test --locked
 ```
 
 Для тестов захвата и экспорта установите FFmpeg и FFprobe в `PATH`, затем запустите `cargo test --locked recorder::tests -- --include-ignored`.
+
+## Лицензия
+
+Исходный код Rewind доступен по [лицензии MIT](LICENCE). На сборки с комплектными библиотеками FFmpeg распространяются условия [GPL-3.0-or-later](https://spdx.org/licenses/GPL-3.0-or-later.html). Тексты лицензий входят в сборку в файле `ffmpeg-native/FFmpeg-LICENSE.txt`. [Исходники FFmpeg и рецепт сборки](docs/ffmpeg-source.md)
 
 Montserrat распространяется по [SIL Open Font License 1.1](ui/fonts/OFL.txt).

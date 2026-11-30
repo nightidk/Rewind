@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
 use std::thread;
@@ -54,6 +54,8 @@ enum VideoInput {
     Wgc {
         adapter: Option<u32>,
         monitor: usize,
+        repeats: bool,
+        automatic_size: Option<(i32, i32)>,
     },
     Dxgi {
         adapter: Option<u32>,
@@ -118,9 +120,17 @@ fn capture_plans(
         .get(settings.display)
         .context("Выбранный монитор отключён")?;
     let output = dxgi_output(display);
+    let repeats = (settings.automatic_capture || matches!(settings.mode, CaptureMode::Wgc))
+        && wgc_repeats(settings);
+    let automatic_size = (repeats && ffmpeg_native::library().is_some())
+        .then_some((display.width & !1, display.height & !1));
     let wgc = VideoInput::Wgc {
-        adapter: output.map(|(adapter, _, _)| adapter),
+        adapter: output
+            .map(|(adapter, _, _)| adapter)
+            .or(automatic_size.map(|_| 0)),
         monitor: display.handle,
+        repeats,
+        automatic_size,
     };
     let gdi = VideoInput::Gdi(display.clone());
     if !settings.automatic_capture {
@@ -132,28 +142,69 @@ fn capture_plans(
         return Ok([plan(input, settings.encoder)].into());
     }
     let mut plans = VecDeque::new();
-    if settings.cursor {
-        // Windows composites the pointer for WGC, including custom cursors with alpha.
-        if let Some((_, _, Some(encoder))) = output {
-            plans.push_back(plan(wgc.clone(), encoder));
-        }
-        plans.push_back(plan(wgc, Encoder::Cpu));
+    let dxgi = output.map(|(adapter, output, _)| VideoInput::Dxgi {
+        adapter: Some(adapter),
+        output,
+    });
+    let hardware = output.and_then(|(_, _, encoder)| encoder);
+    if repeats {
+        plans.push_back(plan(wgc.clone(), hardware.unwrap_or(Encoder::Cpu)));
     }
-    if let Some((adapter, output, hardware)) = output {
-        let dxgi = VideoInput::Dxgi {
-            adapter: Some(adapter),
-            output,
-        };
-        if let Some(encoder) = hardware {
-            plans.push_back(plan(dxgi.clone(), encoder));
+    if let (Some(dxgi), Some(encoder)) = (&dxgi, hardware) {
+        plans.push_back(plan(dxgi.clone(), encoder));
+    }
+    if let Some(dxgi) = dxgi {
+        if repeats && hardware.is_some() {
+            plans.push_back(plan(wgc, Encoder::Cpu));
         }
         plans.push_back(plan(dxgi, Encoder::Cpu));
-        if let Some(encoder) = hardware {
-            plans.push_back(plan(gdi.clone(), encoder));
-        }
+    }
+    if let Some(encoder) = hardware {
+        plans.push_back(plan(gdi.clone(), encoder));
     }
     plans.push_back(plan(gdi, Encoder::Cpu));
     Ok(plans)
+}
+
+fn wgc_repeats(settings: &Settings) -> bool {
+    if let Some(library) = ffmpeg_native::library() {
+        return library.wgc_repeats;
+    }
+    command(&settings.ffmpeg)
+        .args(["-hide_banner", "-h", "filter=gfxcapture"])
+        .output()
+        .is_ok_and(|help| {
+            help.status.success() && String::from_utf8_lossy(&help.stdout).contains("dup_frames")
+        })
+}
+
+fn wgc_source(
+    settings: &Settings,
+    monitor: usize,
+    repeats: bool,
+    automatic_size: Option<(i32, i32)>,
+) -> String {
+    // Vsync can arrive slightly before the minimum update interval at the target FPS.
+    let capture_fps = if repeats {
+        (settings.fps * 5).div_ceil(4)
+    } else {
+        settings.fps
+    };
+    let cursor = u8::from(settings.cursor);
+    let size = if settings.native_resolution {
+        automatic_size.map_or_else(
+            || ":width=-2:height=-2".into(),
+            |(width, height)| format!(":width={width}:height={height}:resize_mode=scale_aspect"),
+        )
+    } else {
+        format!(
+            ":width={}:height={}:resize_mode=scale_aspect",
+            settings.width, settings.height
+        )
+    };
+    format!(
+        "gfxcapture=hmonitor={monitor}:max_framerate={capture_fps}:capture_cursor={cursor}{size}"
+    )
 }
 
 pub fn command(executable: &Path) -> Command {
@@ -267,6 +318,8 @@ struct Session {
     pruned_before: u32,
     retired: VecDeque<u32>,
     progress: Arc<CaptureProgress>,
+    rate_sample: RateSample,
+    fps: Option<u16>,
     encoder: Encoder,
     mode: Option<CaptureMode>,
     reset_at: u64,
@@ -278,7 +331,27 @@ struct Session {
 struct CaptureProgress {
     micros: AtomicU64,
     frames: AtomicU64,
-    fps: AtomicU16,
+    fresh_frames: AtomicU64,
+}
+
+struct RateSample {
+    at: Instant,
+    frames: u64,
+    micros: u64,
+}
+
+impl RateSample {
+    fn measure(&mut self, now: Self) -> Option<u16> {
+        let wall = now.at.duration_since(self.at);
+        if wall < Duration::from_secs(1) {
+            return None;
+        }
+        // After a stall the encoder can submit several video seconds at once.
+        let video = Duration::from_micros(now.micros.saturating_sub(self.micros));
+        let frames = now.frames.saturating_sub(self.frames);
+        *self = now;
+        Some((frames as f64 / wall.max(video).as_secs_f64()).round() as u16)
+    }
 }
 
 impl Session {
@@ -293,9 +366,9 @@ impl Session {
         microphone_muted: Arc<AtomicBool>,
     ) -> Result<Self> {
         let synthetic = matches!(plan.input, VideoInput::Synthetic);
-        let direct = matches!(plan.input, VideoInput::Dxgi { .. } | VideoInput::Wgc { .. })
-            && plan.encoder == Encoder::Nvidia
-            && settings.native_resolution;
+        let direct = plan.encoder == Encoder::Nvidia
+            && (matches!(plan.input, VideoInput::Wgc { .. })
+                || (settings.native_resolution && matches!(plan.input, VideoInput::Dxgi { .. })));
         let directory = Arc::new(Builder::new().prefix("buffer-").tempdir_in(root)?);
         let epoch = chrono::Utc::now().timestamp_micros();
         let audio = AudioRecording::start(
@@ -317,6 +390,11 @@ impl Session {
         let filter_clock = format!(
             "setpts='PTS-STARTPTS+if(eq(N,0),st(0,max(0,RTCTIME-{epoch})),ld(0))/(1000000*TB)'"
         );
+        let filter_clock = if matches!(plan.input, VideoInput::Wgc { repeats: true, .. }) {
+            format!("{filter_clock},fps={}", settings.fps)
+        } else {
+            filter_clock
+        };
         let mut cmd = command(&settings.ffmpeg);
         cmd.current_dir(directory.path())
             .stdin(Stdio::piped())
@@ -345,13 +423,21 @@ impl Session {
             )
         };
         let software_video = format!("{size_filter},setsar=1");
+        let download_filter = |mode| {
+            if matches!(mode, CaptureMode::Wgc) {
+                "hwdownload,format=bgra,setsar=1".into()
+            } else {
+                format!("hwdownload,format=bgra,{software_video}")
+            }
+        };
         let hardware = match &plan.input {
-            VideoInput::Wgc { adapter, monitor } => Some((
-                format!(
-                    "gfxcapture=hmonitor={monitor}:max_framerate={}:capture_cursor={}",
-                    settings.fps,
-                    u8::from(settings.cursor)
-                ),
+            VideoInput::Wgc {
+                adapter,
+                monitor,
+                repeats,
+                automatic_size,
+            } => Some((
+                wgc_source(settings, *monitor, *repeats, *automatic_size),
                 *adapter,
                 CaptureMode::Wgc,
             )),
@@ -378,6 +464,12 @@ impl Session {
             pruned_before: 0,
             retired: VecDeque::new(),
             progress: Arc::clone(&progress),
+            rate_sample: RateSample {
+                at: Instant::now(),
+                frames: 0,
+                micros: 0,
+            },
+            fps: None,
             encoder: plan.encoder,
             mode: None,
             reset_at: 0,
@@ -403,6 +495,14 @@ impl Session {
         if let Some((filter, adapter, mode)) = native_input
             && let Some(library) = ffmpeg_native::library()
         {
+            let automatic_monitor = match &plan.input {
+                VideoInput::Wgc {
+                    monitor,
+                    automatic_size: Some(_),
+                    ..
+                } => Some(*monitor),
+                _ => None,
+            };
             let pixel_format = if plan.encoder == Encoder::Intel {
                 "nv12"
             } else {
@@ -414,42 +514,36 @@ impl Session {
                 format!("{filter},{filter_clock}[v]")
             } else {
                 format!(
-                    "{filter},{filter_clock},hwdownload,format=bgra,{software_video},format={pixel_format}[v]"
+                    "{filter},{filter_clock},{},format={pixel_format}[v]",
+                    download_filter(mode)
                 )
             };
-            let mut frames = 0;
-            let mut rate = (Instant::now(), 0);
             session.native_video = Some(library.video(
                 ffmpeg_native::VideoConfig {
                     graph,
                     encoder: plan.encoder.ffmpeg(),
                     adapter,
+                    automatic_monitor,
                     directory: Arc::clone(&session.directory),
                     fps: settings.fps,
                     bitrate: settings.bitrate,
                     list_size: settings.seconds.div_ceil(SEGMENT) + 8,
                     segment_seconds: SEGMENT,
                 },
-                move |micros| {
-                    progress.micros.store(micros, Ordering::Relaxed);
-                    frames += 1;
-                    progress.frames.store(frames, Ordering::Relaxed);
-                    let interval = rate.0.elapsed();
-                    if interval >= Duration::from_secs(1) {
-                        progress.fps.store(
-                            ((frames - rate.1) as f64 / interval.as_secs_f64()).round() as u16,
-                            Ordering::Relaxed,
-                        );
-                        rate = (Instant::now(), frames);
+                move |micros, fresh| {
+                    if fresh {
+                        progress.fresh_frames.fetch_add(1, Ordering::Relaxed);
                     }
+                    progress.micros.store(micros, Ordering::Relaxed);
+                    progress.frames.fetch_add(1, Ordering::Release);
                 },
             )?);
             session.mode = Some(mode);
             diagnostics::record(
                 "capture",
                 format_args!(
-                    "Embedded FFmpeg video started: mode={mode:?}, encoder={:?}",
-                    plan.encoder
+                    "Embedded FFmpeg video started: mode={mode:?}, encoder={:?}, target_fps={}",
+                    plan.encoder, settings.fps
                 ),
             );
             return Ok(session);
@@ -474,7 +568,7 @@ impl Session {
             let filter = if direct {
                 format!("{filter},{filter_clock}[v]")
             } else {
-                format!("{filter},{filter_clock},hwdownload,format=bgra,{software_video}[v]")
+                format!("{filter},{filter_clock},{}[v]", download_filter(mode))
             };
             cmd.args(["-filter_complex", &filter]);
             Some(mode)
@@ -493,12 +587,10 @@ impl Session {
                 ]);
                 None
             }
-            VideoInput::Wgc { monitor, .. } => hardware_input(
-                format!(
-                    "gfxcapture=hmonitor={monitor}:max_framerate={}:capture_cursor={}",
-                    settings.fps,
-                    u8::from(settings.cursor)
-                ),
+            VideoInput::Wgc {
+                monitor, repeats, ..
+            } => hardware_input(
+                wgc_source(settings, monitor, repeats, None),
                 CaptureMode::Wgc,
             ),
             VideoInput::Dxgi { output, .. } => hardware_input(
@@ -563,7 +655,20 @@ impl Session {
                 "filler=1:force-cfr=0",
             ]),
             Encoder::Nvidia => {
-                cmd.args(["-preset", "p4", "-forced-idr", "1", "-rc", "cbr"]);
+                cmd.args([
+                    "-preset",
+                    "p4",
+                    "-tune",
+                    "ll",
+                    "-zerolatency",
+                    "1",
+                    "-delay",
+                    "4",
+                    "-forced-idr",
+                    "1",
+                    "-rc",
+                    "cbr",
+                ]);
                 // Older builds enable filler with CBR and do not expose a separate option.
                 if command(&settings.ffmpeg)
                     .args(["-hide_banner", "-h", "encoder=h264_nvenc"])
@@ -650,8 +755,6 @@ impl Session {
         thread::Builder::new()
             .name("rewind-clock".into())
             .spawn(move || {
-                let mut frames: u64 = 0;
-                let mut previous = (Instant::now(), 0_u64);
                 for line in BufReader::new(pipe).lines().map_while(|line| line.ok()) {
                     if let Some(micros) = line
                         .strip_prefix("out_time_us=")
@@ -662,19 +765,8 @@ impl Session {
                         .strip_prefix("frame=")
                         .and_then(|value| value.parse().ok())
                     {
-                        frames = count;
-                        progress_reader.frames.store(frames, Ordering::Relaxed);
-                    } else if line.starts_with("progress=") {
-                        let now = Instant::now();
-                        let interval = now.duration_since(previous.0);
-                        if interval >= Duration::from_secs(1) {
-                            let fps =
-                                frames.saturating_sub(previous.1) as f64 / interval.as_secs_f64();
-                            progress_reader
-                                .fps
-                                .store(fps.round() as u16, Ordering::Relaxed);
-                            previous = (now, frames);
-                        }
+                        progress_reader.fresh_frames.store(count, Ordering::Relaxed);
+                        progress_reader.frames.store(count, Ordering::Release);
                     }
                 }
             })?;
@@ -759,6 +851,16 @@ impl Session {
     }
 
     fn tick(&mut self, pinned: Option<&Range<u32>>) -> Result<()> {
+        if self.active()
+            && self.progress.frames.load(Ordering::Acquire) > 0
+            && let Some(fps) = self.rate_sample.measure(RateSample {
+                at: Instant::now(),
+                frames: self.progress.fresh_frames.load(Ordering::Relaxed),
+                micros: self.progress.micros.load(Ordering::Relaxed),
+            })
+        {
+            self.fps = Some(fps);
+        }
         if let Some(audio) = &mut self.audio {
             audio.tick();
             self.level = audio.level();
@@ -1472,9 +1574,7 @@ impl Recorder {
             recorded,
             cycle: self.cycle,
             level: session.level,
-            actual_fps: (phase == "recording"
-                && session.progress.frames.load(Ordering::Relaxed) > 0)
-                .then(|| session.progress.fps.load(Ordering::Relaxed)),
+            actual_fps: (phase == "recording").then_some(session.fps).flatten(),
             encoder: Some(session.encoder),
             capture_mode: session.mode,
             limit: Some(session.settings.seconds),
@@ -1491,6 +1591,34 @@ mod tests {
     use super::*;
     use crate::settings::Track;
 
+    #[test]
+    fn wgc_switching_keeps_native_monitor_dimensions() {
+        let settings = Settings {
+            native_resolution: true,
+            fps: 60,
+            cursor: true,
+            ..Settings::default()
+        };
+        assert_eq!(
+            wgc_source(&settings, 42, true, Some((1920, 1080))),
+            "gfxcapture=hmonitor=42:max_framerate=75:capture_cursor=1:width=1920:height=1080:resize_mode=scale_aspect"
+        );
+    }
+
+    #[test]
+    fn capture_rate_counts_updates_and_handles_stalls_and_catchup() {
+        let start = Instant::now();
+        let sample = |wall_ms, frames, video_ms: u64| RateSample {
+            at: start + Duration::from_millis(wall_ms),
+            frames,
+            micros: video_ms * 1000,
+        };
+        let mut rate = sample(0, 0, 0);
+        assert_eq!(rate.measure(sample(500, 4, 500)), None);
+        assert_eq!(rate.measure(sample(1000, 8, 1000)), Some(8));
+        assert_eq!(rate.measure(sample(2000, 8, 1000)), Some(0));
+        assert_eq!(rate.measure(sample(3000, 83, 2250)), Some(60));
+    }
     #[test]
     fn device_invalidation_has_an_actionable_message() {
         let error = windows::core::Error::from_hresult(

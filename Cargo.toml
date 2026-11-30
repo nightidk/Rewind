@@ -1,8 +1,9 @@
 [package]
 name = "rewind"
-version = "0.7.0"
+version = "0.7.1"
 description = "Instant replay for Windows"
 repository = "https://github.com/nightidk/Rewind"
+license = "MIT"
 edition = "2024"
 rust-version = "1.90"
 

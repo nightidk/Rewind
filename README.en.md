@@ -13,7 +13,7 @@ Instant replay for Windows.
 ## Features
 
 - Replay buffer from 10 seconds to 30 minutes, with a five-minute default.
-- DXGI or GDI screen capture with configurable resolution, frame rate, and bitrate. Supports NVIDIA NVENC, AMD AMF, and Intel Quick Sync on compatible hardware.
+- Automatic capture switches between the desktop and fullscreen apps on the selected display within the same buffer. Resolution, frame rate, and bitrate are configurable. Supports NVIDIA NVENC, AMD AMF, and Intel Quick Sync on compatible hardware.
 - Up to ten audio tracks from system audio, the microphone, or individual apps. Per-app capture is available on Windows 10 version 2004 or later and Windows 11.
 - H.264, H.265, or AV1 export. H.264 clips retain the original video stream.
 - Recording controls in the system tray and fullscreen overlay. Notifications for buffer start, stop, saves, and errors.
@@ -58,10 +58,10 @@ Requires Windows 10 or 11, Microsoft Edge WebView2 Runtime, Rust 1.90 or later w
 cargo build --release --locked
 ```
 
-To build the installer, point Cargo to the extracted FFmpeg 9.1 Full Shared package containing the `bin`, `include`, and `lib` directories.
+To build the installer, point Cargo to the extracted Windows x64 FFmpeg Shared SDK containing the `bin`, `include`, and `lib` directories. [FFmpeg build](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-10-31-12-59)
 
 ```powershell
-$env:REWIND_FFMPEG_SDK = 'C:\SDK\ffmpeg-9.1-full_build-shared'
+$env:REWIND_FFMPEG_SDK = 'C:\SDK\ffmpeg-N-128227-g4811625b5f-win64-gpl-shared'
 cargo build --release --locked
 Start-Process -FilePath target/release/rewind.exe -ArgumentList '--make-installer', 'dist/Rewind.exe' -Wait
 ```
@@ -79,5 +79,9 @@ cargo test --locked
 ```
 
 For capture and export tests, put FFmpeg and FFprobe in `PATH` and run `cargo test --locked recorder::tests -- --include-ignored`.
+
+## License
+
+Rewind's source code is available under the [MIT License](LICENCE). Builds linked against the bundled FFmpeg libraries are subject to [GPL-3.0-or-later](https://spdx.org/licenses/GPL-3.0-or-later.html). The license texts are included in `ffmpeg-native/FFmpeg-LICENSE.txt`. [FFmpeg source and build recipe](docs/ffmpeg-source.md)
 
 Montserrat is distributed under the [SIL Open Font License 1.1](ui/fonts/OFL.txt).

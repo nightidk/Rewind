@@ -1,6 +1,14 @@
+#define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
+#include <windows.h>
+#include <d3d11.h>
+#include <dwmapi.h>
+#include <mmsystem.h>
 #include <errno.h>
+#include <process.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <libavcodec/avcodec.h>
@@ -10,6 +18,8 @@
 #include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_d3d11va.h>
+#include <libavutil/opt.h>
 #include <libavutil/time.h>
 #include <libswscale/swscale.h>
 
@@ -24,12 +34,20 @@ EXPORT void rewind_init(void)
     avdevice_register_all();
 }
 
+EXPORT int rewind_wgc_repeats(void)
+{
+    const AVFilter *filter = avfilter_get_by_name("gfxcapture");
+    const AVClass *options = filter ? filter->priv_class : NULL;
+    return options && av_opt_find(&options, "dup_frames", NULL, 0, AV_OPT_SEARCH_FAKE_OBJ) != NULL;
+}
+
 typedef struct {
     void *context;
     int (*read)(void *, uint8_t *, int);
     int (*write)(void *, const uint8_t *, int);
     int (*stopped)(void *);
-    void (*progress)(void *, int64_t);
+    void (*progress)(void *, int64_t, int);
+    void (*source_changed)(int);
 } RewindIO;
 
 typedef struct {
@@ -205,39 +223,198 @@ done:
     return result;
 }
 
-EXPORT int rewind_video(const char *filter, const char *encoder, const char *adapter,
-                        const char *pattern, const char *index, int fps, int bitrate,
-                        int list_size, unsigned segment_seconds, const RewindIO *io)
+typedef struct {
+    int active;
+    int restore_power_state;
+    PROCESS_POWER_THROTTLING_STATE power_state;
+} CaptureTimer;
+
+static CaptureTimer start_capture_timer(void)
+{
+    CaptureTimer timer = { 0 };
+    timer.active = timeBeginPeriod(1) == TIMERR_NOERROR;
+    if (!timer.active)
+        return timer;
+    // Capture timers must stay accurate with the Rewind window behind a game.
+    HANDLE process = GetCurrentProcess();
+    timer.power_state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    if (GetProcessInformation(process, ProcessPowerThrottling, &timer.power_state, sizeof(timer.power_state))) {
+        PROCESS_POWER_THROTTLING_STATE precise = {
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, 0
+        };
+        timer.restore_power_state = SetProcessInformation(process, ProcessPowerThrottling, &precise, sizeof(precise));
+    }
+    return timer;
+}
+
+static void stop_capture_timer(CaptureTimer *timer)
+{
+    if (timer->restore_power_state)
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &timer->power_state, sizeof(timer->power_state));
+    if (timer->active)
+        timeEndPeriod(1);
+}
+
+static int open_capture_graph(const char *filter, AVBufferRef *device,
+                              AVFilterGraph **graph, AVFilterContext **sink)
+{
+    *graph = avfilter_graph_alloc();
+    AVFilterInOut *inputs = avfilter_inout_alloc(), *outputs = NULL;
+    int result = AVERROR(ENOMEM);
+    if (!*graph || !inputs)
+        goto done;
+    (*graph)->nb_threads = 2;
+    TRY(avfilter_graph_create_filter(sink, avfilter_get_by_name("buffersink"), "capture", NULL, NULL, *graph));
+    inputs->name = av_strdup("v");
+    if (!inputs->name) {
+        result = AVERROR(ENOMEM);
+        goto done;
+    }
+    inputs->filter_ctx = *sink;
+    TRY(avfilter_graph_parse_ptr(*graph, filter, &inputs, &outputs, NULL));
+    if (device) {
+        for (unsigned i = 0; i < (*graph)->nb_filters; ++i) {
+            AVFilterContext *node = (*graph)->filters[i];
+            if (node->filter->flags & AVFILTER_FLAG_HWDEVICE) {
+                node->hw_device_ctx = av_buffer_ref(device);
+                if (!node->hw_device_ctx) {
+                    result = AVERROR(ENOMEM);
+                    goto done;
+                }
+            }
+        }
+    }
+    TRY(avfilter_graph_config(*graph, NULL));
+done:
+    avfilter_inout_free(&inputs);
+    avfilter_inout_free(&outputs);
+    if (result < 0)
+        avfilter_graph_free(graph);
+    return result;
+}
+
+static HWND foreground_fullscreen(HMONITOR monitor)
+{
+    HWND window = GetForegroundWindow();
+    if (!window || window == GetDesktopWindow() || window == GetShellWindow() ||
+        !IsWindowVisible(window) || IsIconic(window) ||
+        MonitorFromWindow(window, MONITOR_DEFAULTTONULL) != monitor)
+        return NULL;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (!pid || pid == GetCurrentProcessId() ||
+        (IsZoomed(window) && (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION)))
+        return NULL;
+
+    MONITORINFO info = { .cbSize = sizeof(info) };
+    RECT bounds;
+    if (!GetMonitorInfoW(monitor, &info) ||
+        (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) &&
+         !GetWindowRect(window, &bounds)))
+        return NULL;
+
+    RECT screen = info.rcMonitor;
+    if (abs(bounds.left - screen.left) <= 2 && abs(bounds.top - screen.top) <= 2 &&
+        abs(bounds.right - screen.right) <= 2 && abs(bounds.bottom - screen.bottom) <= 2)
+        return window;
+    return NULL;
+}
+
+typedef struct {
+    HANDLE worker;
+    HWND target;
+    AVBufferRef *device;
+    AVFilterGraph *graph;
+    AVFilterContext *sink;
+    char filter[1024];
+} CaptureSwitch;
+
+static unsigned __stdcall prepare_capture_source(void *opaque)
+{
+    CaptureSwitch *pending = opaque;
+    open_capture_graph(pending->filter, pending->device, &pending->graph, &pending->sink);
+    return 0;
+}
+
+static void start_capture_switch(CaptureSwitch *pending, HWND target, const char *monitor_filter)
+{
+    // Keep the frame format, canvas and session clock identical for both sources.
+    int count = target
+        ? snprintf(pending->filter, sizeof(pending->filter), "gfxcapture=hwnd=%llu%s",
+                   (unsigned long long)(uintptr_t)target, strchr(monitor_filter, ':'))
+        : snprintf(pending->filter, sizeof(pending->filter), "%s", monitor_filter);
+    if (count < 0 || (size_t)count >= sizeof(pending->filter))
+        return;
+    pending->target = target;
+    pending->worker = (HANDLE)_beginthreadex(NULL, 0, prepare_capture_source, pending, 0, NULL);
+}
+
+static int capture_format_matches(const Track *track, const AVFilterContext *sink)
+{
+    return track->codec->width == av_buffersink_get_w(sink) &&
+        track->codec->height == av_buffersink_get_h(sink) &&
+        track->codec->pix_fmt == av_buffersink_get_format(sink);
+}
+
+static int copy_to_encoder_surface(AVCodecContext *codec, AVFrame *surface, const AVFrame *frame)
+{
+    int result = av_hwframe_get_buffer(codec->hw_frames_ctx, surface, 0);
+    if (result < 0)
+        return result;
+    result = av_frame_copy_props(surface, frame);
+    if (result < 0)
+        return result;
+    const AVHWFramesContext *frames = (const AVHWFramesContext *)codec->hw_frames_ctx->data;
+    AVD3D11VADeviceContext *device = frames->device_ctx->hwctx;
+    D3D11_BOX area = { 0, 0, 0, (UINT)frame->width, (UINT)frame->height, 1 };
+    device->lock(device->lock_ctx);
+    ID3D11DeviceContext_CopySubresourceRegion(device->device_context,
+        (ID3D11Resource *)surface->data[0], (UINT)(uintptr_t)surface->data[1], 0, 0, 0,
+        (ID3D11Resource *)frame->data[0], (UINT)(uintptr_t)frame->data[1], &area);
+    device->unlock(device->lock_ctx);
+    return 0;
+}
+
+EXPORT int rewind_video_capture(const char *filter, const char *encoder, const char *adapter,
+                                const char *pattern, const char *index, int fps, int bitrate,
+                                int list_size, unsigned segment_seconds, uintptr_t automatic_monitor,
+                                const RewindIO *io)
 {
     error_stage = NULL;
     const AVCodec *codec = avcodec_find_encoder_by_name(encoder);
-    AVFilterGraph *graph = avfilter_graph_alloc();
-    AVFilterInOut *inputs = avfilter_inout_alloc(), *outputs = NULL;
+    AVFilterGraph *graph = NULL;
     AVFormatContext *output = NULL;
     AVBufferRef *device = NULL;
+    AVBufferRef *previous_texture = NULL;
+    uint8_t *previous_slice = NULL;
     AVFrame *frame = av_frame_alloc();
+    AVFrame *last_picture = automatic_monitor ? av_frame_alloc() : NULL;
+    AVFrame *surface = NULL;
     AVPacket *packet = av_packet_alloc();
     Track track = { 0 };
     AVDictionary *options = NULL;
     int result = AVERROR(ENOMEM);
     int64_t last_pts = AV_NOPTS_VALUE, next_keyframe = AV_NOPTS_VALUE;
+    int recovery_attempts = 0;
+    CaptureSwitch pending = { 0 };
+    HWND fullscreen = NULL, candidate = NULL, wanted = NULL;
+    int64_t next_poll = 0, next_switch = 0, lost_since = 0;
+    int source_error = 0;
+    CaptureTimer timer = { 0 };
+    const int uses_dxgi = !strncmp(filter, "ddagrab=", 8);
     char value[40];
 
-    if (!codec || !graph || !inputs || !frame || !packet)
+    if (!codec || !frame || !packet || (automatic_monitor && !last_picture))
         goto done;
-    graph->nb_threads = 2;
-    TRY(avfilter_graph_create_filter(&track.sink, avfilter_get_by_name("buffersink"), "capture", NULL, NULL, graph));
-    inputs->name = av_strdup("v");
-    inputs->filter_ctx = track.sink;
-    TRY(avfilter_graph_parse_ptr(graph, filter, &inputs, &outputs, NULL));
-    if (adapter && *adapter) {
+    if (fps >= 30 && (uses_dxgi || !strncmp(filter, "gfxcapture=", 11)))
+        timer = start_capture_timer();
+    if (adapter && *adapter)
         TRY(av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_D3D11VA, adapter, NULL, 0));
-        for (unsigned i = 0; i < graph->nb_filters; ++i) {
-            if (graph->filters[i]->filter->flags & AVFILTER_FLAG_HWDEVICE)
-                graph->filters[i]->hw_device_ctx = av_buffer_ref(device);
-        }
-    }
-    TRY(avfilter_graph_config(graph, NULL));
+    pending.device = device;
+    result = open_capture_graph(filter, device, &graph, &track.sink);
+    if (result < 0)
+        goto done;
     TRY(avformat_alloc_output_context2(&output, NULL, "segment", pattern));
     track.codec = avcodec_alloc_context3(codec);
     if (!track.codec) {
@@ -257,13 +434,30 @@ EXPORT int rewind_video(const char *filter, const char *encoder, const char *ada
     track.codec->gop_size = fps * segment_seconds;
     track.codec->max_b_frames = 0;
     AVBufferRef *hardware_frames = av_buffersink_get_hw_frames_ctx(track.sink);
-    if (hardware_frames) {
+    if (automatic_monitor && hardware_frames && track.codec->pix_fmt == AV_PIX_FMT_D3D11) {
+        // Keep NVENC's registered textures alive when WGC replaces its capture pool.
+        const AVHWFramesContext *capture_frames = (const AVHWFramesContext *)hardware_frames->data;
+        track.codec->hw_frames_ctx = av_hwframe_ctx_alloc(capture_frames->device_ref);
+        surface = av_frame_alloc();
+        if (!track.codec->hw_frames_ctx || !surface)
+            goto done;
+        AVHWFramesContext *encoder_frames = (AVHWFramesContext *)track.codec->hw_frames_ctx->data;
+        encoder_frames->format = capture_frames->format;
+        encoder_frames->sw_format = capture_frames->sw_format;
+        encoder_frames->width = track.codec->width;
+        encoder_frames->height = track.codec->height;
+        TRY(av_hwframe_ctx_init(track.codec->hw_frames_ctx));
+    } else if (hardware_frames) {
         track.codec->hw_frames_ctx = av_buffer_ref(hardware_frames);
         if (!track.codec->hw_frames_ctx)
             goto done;
     }
     if (!strcmp(encoder, "h264_nvenc")) {
         av_dict_set(&options, "preset", "p4", 0);
+        av_dict_set(&options, "tune", "ll", 0);
+        av_dict_set(&options, "zerolatency", "1", 0);
+        // Submit several frames before waiting for the first bitstream from the GPU.
+        av_dict_set(&options, "delay", "4", 0);
         av_dict_set(&options, "forced-idr", "1", 0);
         av_dict_set(&options, "rc", "cbr", 0);
         av_dict_set(&options, "cbr_padding", "1", 0);
@@ -296,18 +490,113 @@ EXPORT int rewind_video(const char *filter, const char *encoder, const char *ada
     TRY(avformat_write_header(output, &options));
 
     AVRational input_clock = av_buffersink_get_time_base(track.sink);
+    int64_t frame_duration = av_rescale_q(1, av_inv_q(track.codec->framerate), track.codec->time_base);
+    const int recover_dxgi = device && uses_dxgi;
+    if (automatic_monitor)
+        io->source_changed(0);
     while (!io->stopped(io->context)) {
-        result = av_buffersink_get_frame(track.sink, frame);
+        if (automatic_monitor) {
+            int64_t now = av_gettime_relative();
+            if (now >= next_poll) {
+                HWND observed = foreground_fullscreen((HMONITOR)automatic_monitor);
+                if (observed == candidate && wanted != observed) {
+                    wanted = observed;
+                    next_switch = 0;
+                }
+                candidate = observed;
+                next_poll = now + 100000;
+            }
+            if (pending.worker && WaitForSingleObject(pending.worker, 0) == WAIT_OBJECT_0) {
+                CloseHandle(pending.worker);
+                pending.worker = NULL;
+                if (pending.graph && pending.target == (lost_since ? NULL : wanted) &&
+                    capture_format_matches(&track, pending.sink)) {
+                    avfilter_graph_free(&graph);
+                    graph = pending.graph;
+                    pending.graph = NULL;
+                    track.sink = pending.sink;
+                    input_clock = av_buffersink_get_time_base(track.sink);
+                    fullscreen = pending.target;
+                    lost_since = 0;
+                    io->source_changed(fullscreen != NULL);
+                }
+                avfilter_graph_free(&pending.graph);
+            }
+            if (!pending.worker && now >= next_switch && (lost_since || wanted != fullscreen)) {
+                // If a window closes or becomes unavailable, recover the display first.
+                start_capture_switch(&pending, lost_since ? NULL : wanted, filter);
+                next_switch = now + (lost_since ? 250000 : 1000000);
+            }
+            if (lost_since && now - lost_since >= 5 * AV_TIME_BASE) {
+                result = source_error;
+                error_stage = "could not restore WGC display capture";
+                goto done;
+            }
+        }
+        result = lost_since ? source_error : av_buffersink_get_frame(track.sink, frame);
         if (result == AVERROR(EAGAIN)) {
             av_usleep(1000);
             continue;
         }
-        if (result == AVERROR_EOF)
+        if (result == AVERROR_EOF && !automatic_monitor)
             break;
-        if (result < 0)
+        if (result == AVERROR_EXTERNAL && recover_dxgi && last_pts != AV_NOPTS_VALUE) {
+            // Reopen the duplication source after a desktop/fullscreen switch. The encoder,
+            // segment index and independent audio timeline stay open.
+            avfilter_graph_free(&graph);
+            while (recovery_attempts < 12 && !io->stopped(io->context)) {
+                ++recovery_attempts;
+                av_usleep(250000);
+                result = open_capture_graph(filter, device, &graph, &track.sink);
+                if (result >= 0)
+                    break;
+            }
+            if (io->stopped(io->context))
+                break;
+            if (result < 0)
+                goto done;
+            if (!capture_format_matches(&track, track.sink)) {
+                result = AVERROR_OUTPUT_CHANGED;
+                error_stage = "capture format changed after DXGI reconnect";
+                goto done;
+            }
+            input_clock = av_buffersink_get_time_base(track.sink);
+            next_keyframe = last_pts;
+            continue;
+        }
+        int repeated = 0;
+        if (result < 0 && automatic_monitor) {
+            if (!lost_since) {
+                source_error = result;
+                lost_since = av_gettime_relative();
+                next_switch = 0;
+            }
+            av_usleep(AV_TIME_BASE / fps);
+            if (last_pts == AV_NOPTS_VALUE)
+                continue;
+            TRY(av_frame_ref(frame, last_picture));
+            frame->pts = last_pts + frame_duration;
+            repeated = 1;
+        } else if (result < 0) {
             goto done;
-        frame->pts = av_rescale_q(frame->pts, input_clock, track.codec->time_base);
+        } else {
+            frame->pts = av_rescale_q(frame->pts, input_clock, track.codec->time_base);
+        }
+        recovery_attempts = 0;
+        frame->duration = frame_duration;
         if (frame->pts > last_pts) {
+            int fresh = !repeated;
+            if (fresh && frame->format == AV_PIX_FMT_D3D11 && frame->buf[0]) {
+                // The capture source and FPS filter repeat frames by referencing the same texture.
+                fresh = !previous_texture || previous_texture->buffer != frame->buf[0]->buffer ||
+                    previous_slice != frame->data[1];
+                if (fresh) {
+                    TRY(av_buffer_replace(&previous_texture, frame->buf[0]));
+                    previous_slice = frame->data[1];
+                }
+            }
+            if (last_picture && !repeated)
+                TRY(av_frame_replace(last_picture, frame));
             last_pts = frame->pts;
             frame->pict_type = AV_PICTURE_TYPE_NONE;
             if (next_keyframe == AV_NOPTS_VALUE)
@@ -317,8 +606,14 @@ EXPORT int rewind_video(const char *filter, const char *encoder, const char *ada
                 int64_t period = (int64_t)segment_seconds * 90000;
                 next_keyframe += ((frame->pts - next_keyframe) / period + 1) * period;
             }
-            TRY(encode(&track, frame, packet, output));
-            io->progress(io->context, av_rescale_q(last_pts, track.codec->time_base, AV_TIME_BASE_Q));
+            if (surface) {
+                TRY(copy_to_encoder_surface(track.codec, surface, frame));
+                TRY(encode(&track, surface, packet, output));
+                av_frame_unref(surface);
+            } else {
+                TRY(encode(&track, frame, packet, output));
+            }
+            io->progress(io->context, av_rescale_q(last_pts, track.codec->time_base, AV_TIME_BASE_Q), fresh);
         }
         av_frame_unref(frame);
     }
@@ -326,13 +621,20 @@ EXPORT int rewind_video(const char *filter, const char *encoder, const char *ada
     result = av_write_trailer(output);
 
 done:
+    if (pending.worker) {
+        WaitForSingleObject(pending.worker, INFINITE);
+        CloseHandle(pending.worker);
+    }
+    avfilter_graph_free(&pending.graph);
+    stop_capture_timer(&timer);
     av_dict_free(&options);
-    avfilter_inout_free(&inputs);
-    avfilter_inout_free(&outputs);
     avfilter_graph_free(&graph);
     av_buffer_unref(&device);
+    av_buffer_unref(&previous_texture);
     avcodec_free_context(&track.codec);
     av_frame_free(&frame);
+    av_frame_free(&last_picture);
+    av_frame_free(&surface);
     av_packet_free(&packet);
     avformat_free_context(output);
     return result;

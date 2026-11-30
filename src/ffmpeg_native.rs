@@ -23,7 +23,8 @@ struct Callbacks {
     read: Option<unsafe extern "C" fn(*mut c_void, *mut u8, i32) -> i32>,
     write: Option<unsafe extern "C" fn(*mut c_void, *const u8, i32) -> i32>,
     stop: Option<unsafe extern "C" fn(*mut c_void) -> i32>,
-    progress: Option<unsafe extern "C" fn(*mut c_void, i64)>,
+    progress: Option<unsafe extern "C" fn(*mut c_void, i64, i32)>,
+    source_changed: Option<unsafe extern "C" fn(i32)>,
 }
 
 type Aac = unsafe extern "C" fn(*const c_char, i32, i32, *const c_char, *const Callbacks) -> i32;
@@ -37,10 +38,12 @@ type Video = unsafe extern "C" fn(
     i32,
     i32,
     u32,
+    usize,
     *const Callbacks,
 ) -> i32;
 type ErrorText = unsafe extern "C" fn(i32, *mut c_char, i32);
 type Init = unsafe extern "C" fn();
+type WgcRepeats = unsafe extern "C" fn() -> i32;
 #[repr(C)]
 struct ReplayOptions {
     encoders: *const *const c_char,
@@ -61,6 +64,7 @@ pub struct Library {
     video: Video,
     mux: Mux,
     error_text: ErrorText,
+    pub wgc_repeats: bool,
 }
 
 pub fn library() -> Option<&'static Library> {
@@ -99,14 +103,15 @@ impl Library {
         }?;
         let aac =
             unsafe { GetProcAddress(module, s!("rewind_aac")) }.context("Missing rewind_aac")?;
-        let video = unsafe { GetProcAddress(module, s!("rewind_video")) }
-            .context("Missing rewind_video")?;
+        let video = unsafe { GetProcAddress(module, s!("rewind_video_capture")) }
+            .context("Missing rewind_video_capture")?;
         let mux = unsafe { GetProcAddress(module, s!("rewind_export")) }
             .context("Missing rewind_export")?;
         let error_text = unsafe { GetProcAddress(module, s!("rewind_av_error")) }
             .context("Missing rewind_av_error")?;
         let init =
             unsafe { GetProcAddress(module, s!("rewind_init")) }.context("Missing rewind_init")?;
+        let wgc_repeats = unsafe { GetProcAddress(module, s!("rewind_wgc_repeats")) };
         Ok(unsafe {
             transmute::<Export, Init>(init)();
             Self {
@@ -114,6 +119,8 @@ impl Library {
                 video: transmute::<Export, Video>(video),
                 mux: transmute::<Export, Mux>(mux),
                 error_text: transmute::<Export, ErrorText>(error_text),
+                wgc_repeats: wgc_repeats
+                    .is_some_and(|query| transmute::<Export, WgcRepeats>(query)() != 0),
             }
         })
     }
@@ -211,6 +218,7 @@ impl Library {
             write: Some(write_audio),
             stop: None,
             progress: None,
+            source_changed: None,
         };
         self.result(unsafe {
             (self.aac)(
@@ -226,7 +234,7 @@ impl Library {
     pub fn video(
         &'static self,
         config: VideoConfig,
-        progress: impl FnMut(u64) + Send + 'static,
+        progress: impl FnMut(u64, bool) + Send + 'static,
     ) -> Result<Task> {
         let stop = Arc::new(AtomicBool::new(false));
         let mut state = (Arc::clone(&stop), progress);
@@ -243,13 +251,14 @@ impl Library {
                 )?;
                 let pattern = video_path(config.directory.path().join("chunk-%09d.ts"))?;
                 let index = video_path(config.directory.path().join("segments.csv"))?;
-                fn callbacks<F: FnMut(u64)>(state: &mut (Arc<AtomicBool>, F)) -> Callbacks {
+                fn callbacks<F: FnMut(u64, bool)>(state: &mut (Arc<AtomicBool>, F)) -> Callbacks {
                     Callbacks {
                         context: (state as *mut (Arc<AtomicBool>, F)).cast(),
                         read: None,
                         write: None,
                         stop: Some(stopped::<F>),
                         progress: Some(video_progress::<F>),
+                        source_changed: Some(video_source_changed),
                     }
                 }
                 let io = callbacks(&mut state);
@@ -264,6 +273,7 @@ impl Library {
                         (config.bitrate * 1000) as i32,
                         config.list_size as i32,
                         config.segment_seconds,
+                        config.automatic_monitor.unwrap_or_default(),
                         &io,
                     )
                 })
@@ -295,6 +305,7 @@ pub struct VideoConfig {
     pub graph: String,
     pub encoder: &'static str,
     pub adapter: Option<u32>,
+    pub automatic_monitor: Option<usize>,
     pub directory: Arc<tempfile::TempDir>,
     pub fps: u32,
     pub bitrate: u32,
@@ -363,7 +374,20 @@ unsafe extern "C" fn stopped<F>(context: *mut c_void) -> i32 {
     state.0.load(Ordering::Relaxed).into()
 }
 
-unsafe extern "C" fn video_progress<F: FnMut(u64)>(context: *mut c_void, timestamp: i64) {
+unsafe extern "C" fn video_progress<F: FnMut(u64, bool)>(
+    context: *mut c_void,
+    timestamp: i64,
+    fresh: i32,
+) {
     let state = unsafe { &mut *context.cast::<(Arc<AtomicBool>, F)>() };
-    state.1(timestamp.max(0) as u64);
+    state.1(timestamp.max(0) as u64, fresh != 0);
+}
+
+unsafe extern "C" fn video_source_changed(fullscreen: i32) {
+    let source = if fullscreen != 0 {
+        "fullscreen window"
+    } else {
+        "display"
+    };
+    diagnostics::record("capture", format_args!("Automatic video source: {source}"));
 }
